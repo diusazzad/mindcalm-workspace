@@ -1,9 +1,13 @@
-import { test, describe, beforeEach, afterEach } from "node:test";
+﻿import { test, describe, beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import {
   SmartSpectraService,
   CognitiveState,
   createSmartSpectraSession,
+  getSessionService,
+  removeSessionService,
+  sweepExpiredSessions,
+  getSessionRegistrySize,
 } from "../services/smartspectra.js";
 
 describe("SmartSpectraService Unit Tests", () => {
@@ -74,8 +78,11 @@ describe("SmartSpectraService Unit Tests", () => {
     assert.ok(Object.values(CognitiveState).includes(vitals.cognitiveState));
   });
 
-  test("should decode native SmartSpectra protobuf metrics with confidence gating", async () => {
+  test("should decode native SmartSpectra protobuf metrics with confidence gating and normalized blink rate", async () => {
     const { Metrics } = await import("@smartspectra/node-sdk/messages");
+    service.setConsent(true);
+    service.startSession();
+
     const encoded = Metrics.encode({
       cardio: {
         pulseRate: [
@@ -110,7 +117,95 @@ describe("SmartSpectraService Unit Tests", () => {
     assert.equal(emitted.vitals.respirationRpm, 13.8);
     assert.equal(emitted.vitals.respirationConfidence, 81);
     assert.equal(emitted.vitals.blinksTotal, 1);
+    assert.equal(emitted.vitals.blinkRatePerMin, 4);
     assert.equal(emitted.vitals.isTalking, false);
+  });
+
+  test("should gate apneaDetected to false while user is talking", async () => {
+    const { Metrics } = await import("@smartspectra/node-sdk/messages");
+    const encoded = Metrics.encode({
+      cardio: {
+        pulseRate: [{ value: 72, confidence: 80, stable: true, timestamp: 1000 }],
+      },
+      breathing: {
+        rate: [{ value: 9.0, confidence: 70, stable: true, timestamp: 1000 }],
+        apnea: [{ detected: true, stable: true, timestamp: 1000 }],
+      },
+      face: {
+        talking: [{ detected: true, stable: true, timestamp: 1000 }],
+      },
+    }).finish();
+
+    service._handleNativeSdkMetrics(encoded, 2000);
+
+    assert.equal(service.currentVitals.isTalking, true);
+    assert.equal(service.currentVitals.apneaDetected, false);
+    assert.equal(service.currentVitals.cognitiveState, CognitiveState.CALM_FLOW);
+  });
+
+  test("should clear waveform buffer and reset confidence when validationStatus is non-zero", () => {
+    service.setConsent(true);
+    service.startSession();
+    service.waveformBuffer = [
+      { timestamp: 1, ppg: 0.4, resp: 0.2 },
+      { timestamp: 2, ppg: 0.5, resp: 0.3 },
+    ];
+    service.currentVitals.pulseConfidence = 85;
+    service.currentVitals.pulseStable = true;
+    service.currentVitals.apneaDetected = true;
+
+    let validationEvt = null;
+    service.once("validation", (evt) => {
+      validationEvt = evt;
+    });
+
+    service._handleValidationStatus(2, 5000, "Face out of frame");
+
+    assert.equal(service.waveformBuffer.length, 0);
+    assert.equal(service.currentVitals.pulseConfidence, 0);
+    assert.equal(service.currentVitals.pulseStable, false);
+    assert.equal(service.currentVitals.apneaDetected, false);
+    assert.equal(service.currentVitals.validationStatus, "VALIDATION_2");
+    assert.equal(validationEvt?.waveformCleared, true);
+  });
+
+  test("should make destroy() idempotent without double-stopping native SDK", async () => {
+    let stopCalls = 0;
+    let destroyCalls = 0;
+    service.sdkInstance = {
+      stopAsync: async () => {
+        stopCalls++;
+      },
+      destroy: async () => {
+        destroyCalls++;
+      },
+    };
+    service.sdkLoaded = true;
+    service.nativeStreamingActive = true;
+    service.isActive = true;
+
+    await Promise.all([service.destroy(), service.destroy()]);
+    await service.destroy();
+
+    assert.equal(stopCalls, 1);
+    assert.equal(destroyCalls, 1);
+    assert.equal(service.sdkInstance, null);
+  });
+
+  test("should clear prior apneaDetected when subsequent packet only indicates talking", async () => {
+    const { Metrics } = await import("@smartspectra/node-sdk/messages");
+    service.currentVitals.apneaDetected = true;
+
+    const encoded = Metrics.encode({
+      face: {
+        talking: [{ detected: true, stable: true, timestamp: 3000 }],
+      },
+    }).finish();
+
+    service._handleNativeSdkMetrics(encoded, 3000);
+
+    assert.equal(service.currentVitals.isTalking, true);
+    assert.equal(service.currentVitals.apneaDetected, false);
   });
 
   test("should reset session and zero rolling counters", () => {
@@ -124,7 +219,7 @@ describe("SmartSpectraService Unit Tests", () => {
     assert.equal(service.waveformBuffer.length, 0);
   });
 
-  test("should isolate state across per-client sessions", async () => {
+  test("should isolate state across per-client sessions and sweep expired TTL sessions", async () => {
     const userA = createSmartSpectraSession("test_key");
     const userB = createSmartSpectraSession("test_key");
     await Promise.all([userA.ensureReady(), userB.ensureReady()]);
@@ -138,5 +233,18 @@ describe("SmartSpectraService Unit Tests", () => {
     assert.equal(userB.isActive, false);
 
     await Promise.all([userA.destroy(), userB.destroy()]);
+
+    const beforeCount = getSessionRegistrySize();
+    const ephemeralId = "ttl_test_session_123";
+    const svc = getSessionService(ephemeralId);
+    await svc.ensureReady();
+    assert.equal(getSessionRegistrySize(), beforeCount + 1);
+
+    svc.touch(Date.now() - 20 * 60 * 1000);
+    const removed = sweepExpiredSessions(Date.now(), 15 * 60 * 1000);
+    assert.ok(removed >= 1);
+    assert.equal(getSessionRegistrySize(), beforeCount);
+
+    removeSessionService(ephemeralId);
   });
 });

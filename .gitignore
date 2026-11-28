@@ -40,4 +40,3 @@ Thumbs.db
 *.webm
 *.avi
 *.mov
-!demo_assets/*.mp4

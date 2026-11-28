@@ -13,6 +13,26 @@ import {
   Target,
 } from "lucide-react";
 import { OpticalEngine } from "../services/opticalEngine";
+import { useCameraStream } from "../hooks/useCameraStream";
+import { computeDynamicGuideDimensions } from "../utils/framingGeometry";
+import { getRespPhaseLabel } from "../utils/vitalsHelpers";
+
+const INITIAL_OPTICAL_STATS = {
+  faceDetected: false,
+  isAligned: false,
+  isCalibrated: false,
+  calibrationProgress: 0,
+  faceBox: null,
+  rois: null,
+  isBlink: false,
+  justBlinked: false,
+  totalBlinks: 0,
+  blinkRateCpm: 0,
+  pulseBpm: 0,
+  respirationRpm: 0,
+  isTalking: false,
+  respPhase: "Standby",
+};
 
 export default function CameraPreviewHUD({
   isConsentGranted,
@@ -22,39 +42,28 @@ export default function CameraPreviewHUD({
   onOpticalTelemetry,
   onSendFrame = null,
 }) {
-  const videoRef = useRef(null);
   const frameCanvasRef = useRef(null);
   const lastWsFrameRef = useRef(0);
-  const [stream, setStream] = useState(null);
-  const [cameraError, setCameraError] = useState(null);
   const [isMutedVideo, setIsMutedVideo] = useState(false);
 
-  // Optical HUD Visual Feedback States
-  const [opticalStats, setOpticalStats] = useState({
-    faceDetected: false,
-    isAligned: false,
-    isCalibrated: false,
-    calibrationProgress: 0,
-    faceBox: null,
-    rois: null,
-    isBlink: false,
-    justBlinked: false,
-    totalBlinks: 0,
-    blinkRateCpm: 0,
-    pulseBpm: 0,
-    respirationRpm: 0,
-    isTalking: false,
-    respPhase: "Standby",
+  const { videoRef, stream, cameraError } = useCameraStream({
+    enabled: Boolean(isConsentGranted && isSessionActive && !isMutedVideo),
   });
 
+  const [opticalStats, setOpticalStats] = useState(INITIAL_OPTICAL_STATS);
   const [blinkFlash, setBlinkFlash] = useState(false);
   const engineRef = useRef(null);
   const animFrameRef = useRef(null);
+  const blinkTimeoutRef = useRef(null);
 
   // Initialize Optical Engine
   useEffect(() => {
     engineRef.current = new OpticalEngine();
     return () => {
+      if (blinkTimeoutRef.current) {
+        clearTimeout(blinkTimeoutRef.current);
+        blinkTimeoutRef.current = null;
+      }
       if (engineRef.current) {
         engineRef.current.reset();
       }
@@ -65,22 +74,7 @@ export default function CameraPreviewHUD({
   useEffect(() => {
     if (!isSessionActive && engineRef.current) {
       engineRef.current.reset();
-      setOpticalStats({
-        faceDetected: false,
-        isAligned: false,
-        isCalibrated: false,
-        calibrationProgress: 0,
-        faceBox: null,
-        rois: null,
-        isBlink: false,
-        justBlinked: false,
-        totalBlinks: 0,
-        blinkRateCpm: 0,
-        pulseBpm: 0,
-        respirationRpm: 0,
-        isTalking: false,
-        respPhase: "Standby",
-      });
+      setOpticalStats(INITIAL_OPTICAL_STATS);
     }
   }, [isSessionActive]);
 
@@ -96,7 +90,6 @@ export default function CameraPreviewHUD({
 
     let lastTick = 0;
     const processLoop = (timestamp) => {
-      // Throttle to ~30 FPS (33ms) to maintain smooth telemetry
       if (timestamp - lastTick >= 30) {
         lastTick = timestamp;
 
@@ -106,16 +99,14 @@ export default function CameraPreviewHUD({
           if (telemetry) {
             if (telemetry.justBlinked) {
               setBlinkFlash(true);
-              setTimeout(() => setBlinkFlash(false), 220);
+              if (blinkTimeoutRef.current) clearTimeout(blinkTimeoutRef.current);
+              blinkTimeoutRef.current = setTimeout(() => setBlinkFlash(false), 220);
             }
 
-            const respPhase = !telemetry.isAligned
-              ? "Standby"
-              : telemetry.respWave > 0.15
-                ? "Inhale (Rising)"
-                : telemetry.respWave < -0.15
-                  ? "Exhale (Falling)"
-                  : "Hold / Neutral";
+            const respPhase = getRespPhaseLabel({
+              isAligned: telemetry.isAligned,
+              respWave: telemetry.respWave,
+            });
 
             setOpticalStats({
               faceDetected: telemetry.faceDetected,
@@ -193,82 +184,26 @@ export default function CameraPreviewHUD({
         animFrameRef.current = null;
       }
     };
-  }, [isSessionActive, stream, isMutedVideo, onOpticalTelemetry, onSendFrame]);
+  }, [
+    isSessionActive,
+    stream,
+    isMutedVideo,
+    onOpticalTelemetry,
+    onSendFrame,
+    videoRef,
+  ]);
 
-  // Webcam stream management
-  useEffect(() => {
-    let activeStream = null;
-
-    if (isConsentGranted && isSessionActive && !isMutedVideo) {
-      navigator.mediaDevices
-        ?.getUserMedia({
-          video: {
-            width: { ideal: 640 },
-            height: { ideal: 480 },
-            facingMode: "user",
-          },
-          audio: false,
-        })
-        .then((mediaStream) => {
-          activeStream = mediaStream;
-          setStream(mediaStream);
-          setCameraError(null);
-          if (videoRef.current) {
-            videoRef.current.srcObject = mediaStream;
-            videoRef.current.onloadedmetadata = () => {
-              videoRef.current
-                .play()
-                .catch((e) => console.warn("Video play error:", e));
-            };
-          }
-        })
-        .catch((err) => {
-          console.warn("Webcam access error:", err.message);
-          setCameraError(err.message || "Camera permission denied");
-        });
-    } else {
-      if (stream) {
-        stream.getTracks().forEach((track) => track.stop());
-        setStream(null);
-      }
-      if (videoRef.current) {
-        videoRef.current.srcObject = null;
-      }
-    }
-
-    return () => {
-      if (activeStream) {
-        activeStream.getTracks().forEach((track) => track.stop());
-      }
-    };
-  }, [isConsentGranted, isSessionActive, isMutedVideo]);
-
-  // Stream play safety
-  useEffect(() => {
-    if (stream && videoRef.current) {
-      videoRef.current.srcObject = stream;
-      videoRef.current.play().catch((e) => console.warn("Play error:", e));
-    }
-  }, [stream]);
-
-  // Dynamic face scaling based on live camera detection and user's calibrated profile
-  const currentRatio =
-    calibratedProfile?.headRatio ||
-    (opticalStats.faceBox
-      ? Math.round((opticalStats.faceBox.h / opticalStats.faceBox.w) * 100) /
-        100
-      : 1.35);
-
-  const baseWidth = opticalStats.faceBox?.w
-    ? opticalStats.faceBox.w * 1.15
-    : calibratedProfile?.headWidthPx
-      ? calibratedProfile.headWidthPx * 1.15
-      : 145;
-
-  const customGuideWidth = Math.round(Math.min(210, Math.max(115, baseWidth)));
-  const customGuideHeight = Math.round(
-    customGuideWidth * Math.max(1.22, Math.min(1.45, currentRatio)),
-  );
+  const {
+    guideWidth: customGuideWidth,
+    guideHeight: customGuideHeight,
+    headRatio: currentRatio,
+  } = computeDynamicGuideDimensions({
+    calibratedProfile,
+    faceBox: opticalStats.faceBox,
+    defaultWidth: 145,
+    minWidth: 115,
+    maxWidth: 210,
+  });
 
   return (
     <div className="rounded-2xl border border-slate-800 bg-slate-900/90 p-4 shadow-xl flex flex-col justify-between">
@@ -342,7 +277,6 @@ export default function CameraPreviewHUD({
 
         {stream && !isMutedVideo ? (
           <div className="absolute inset-0 pointer-events-none flex flex-col justify-between p-2 select-none">
-            {/* Top Status Bar */}
             <div
               className={`flex justify-between items-center text-[10px] font-mono backdrop-blur-sm px-2.5 py-1 rounded-lg border shadow-lg transition-colors duration-200 ${
                 opticalStats.isAligned
@@ -374,12 +308,11 @@ export default function CameraPreviewHUD({
                 {calibratedProfile
                   ? `RATIO: ${calibratedProfile.headRatio}`
                   : opticalStats.faceBox
-                    ? `RATIO: ${Math.round((opticalStats.faceBox.h / opticalStats.faceBox.w) * 100) / 100}`
+                    ? `RATIO: ${currentRatio}`
                     : "30Hz OPTICAL"}
               </span>
             </div>
 
-            {/* Central Anatomical Target Silhouette */}
             <div className="relative w-full h-full my-auto flex flex-col items-center justify-end pb-0">
               {opticalStats.isAligned ? (
                 <div className="relative w-full flex flex-col items-center justify-end">
@@ -394,12 +327,10 @@ export default function CameraPreviewHUD({
                         : "border-emerald-400"
                     }`}
                   >
-                    {/* 1. Forehead rPPG Region */}
                     <div className="absolute top-2 left-1/2 -translate-x-1/2 w-20 h-5 border border-emerald-400 bg-emerald-950/70 rounded flex items-center justify-center text-[7.5px] font-mono text-emerald-300 font-bold z-10">
                       <span className="animate-pulse">FOREHEAD rPPG</span>
                     </div>
 
-                    {/* 2. Bilateral Eye Symbols Reticle (46%) */}
                     <div className="absolute top-[46%] left-0 right-0 -translate-y-1/2 flex justify-between px-2.5 z-10">
                       <div
                         className={`flex items-center space-x-1 px-1.5 py-0.5 border rounded-full text-[7.5px] font-mono transition-all duration-150 ${
@@ -444,7 +375,6 @@ export default function CameraPreviewHUD({
                       </div>
                     </div>
 
-                    {/* 3. Precision Nose Airflow Marker (64%) */}
                     <div className="absolute top-[64%] left-1/2 -translate-x-1/2 -translate-y-1/2 flex flex-col items-center justify-center z-10">
                       <div className="w-5 h-5 border border-cyan-400 rounded-full flex items-center justify-center bg-cyan-950/80 shadow-[0_0_8px_rgba(6,182,212,0.6)]">
                         <Target
@@ -457,7 +387,6 @@ export default function CameraPreviewHUD({
                       </span>
                     </div>
 
-                    {/* 4. Mouth / Speech Motion Reticle (80%) */}
                     <div className="absolute top-[80%] left-1/2 -translate-x-1/2 -translate-y-1/2 z-10 whitespace-nowrap">
                       <div
                         className={`px-2 py-0.5 border rounded text-[7px] font-mono transition-all duration-150 ${
@@ -471,7 +400,6 @@ export default function CameraPreviewHUD({
                     </div>
                   </div>
 
-                  {/* Neck / Clavicle Guide */}
                   <div
                     style={{
                       width: `${Math.round(customGuideWidth * 0.48)}px`,
@@ -483,7 +411,6 @@ export default function CameraPreviewHUD({
                     </span>
                   </div>
 
-                  {/* Natural Sloping Trapezius Shoulders */}
                   <div className="w-full relative -mt-3 pointer-events-none z-0 px-1">
                     <svg
                       className="w-full h-12 overflow-visible"
@@ -588,7 +515,6 @@ export default function CameraPreviewHUD({
               )}
             </div>
 
-            {/* Bottom Optical HUD Metrics Strip */}
             <div className="flex justify-between items-center text-[9px] font-mono bg-slate-950/85 backdrop-blur-sm px-2.5 py-1.5 rounded-lg border border-slate-800 text-slate-300">
               <span className="flex items-center space-x-1 text-amber-300">
                 <Eye className="h-3 w-3 text-amber-400" />

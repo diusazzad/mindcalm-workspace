@@ -1,7 +1,8 @@
 import { test, describe, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { app, server } from "../index.js";
-import { smartSpectraService } from "../services/smartspectra.js";
+import WebSocket from "ws";
+import { smartSpectraService, removeSessionService } from "../services/smartspectra.js";
 
 describe("API Route Integration Tests", () => {
   let baseUrl;
@@ -76,5 +77,36 @@ describe("API Route Integration Tests", () => {
     assert.equal(res.status, 200);
     const data = await res.json();
     assert.equal(data.status, "stopped");
+  });
+
+  test("WebSocket StrictMode overlap keeps consented session intact across first-socket close", async () => {
+    const sid = "strictmode_test_" + Date.now();
+    await fetch(`${baseUrl}/api/consent`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "x-session-id": sid },
+      body: JSON.stringify({ granted: true }),
+    });
+
+    const wsUrl = baseUrl.replace(/^http/, "ws") + `/ws/vitals?sessionId=${sid}`;
+    const ws1 = new WebSocket(wsUrl);
+    await new Promise((resolve) => ws1.once("open", resolve));
+
+    const ws2 = new WebSocket(wsUrl);
+    const secondState = await new Promise((resolve) => {
+      ws2.once("message", (raw) => resolve(JSON.parse(raw.toString())));
+    });
+    assert.equal(secondState.consent_granted, true);
+
+    ws1.close();
+    await new Promise((resolve) => setTimeout(resolve, 60));
+
+    const consentCheck = await fetch(`${baseUrl}/api/consent`, {
+      headers: { "x-session-id": sid },
+    }).then((r) => r.json());
+    assert.equal(consentCheck.consent_granted, true);
+
+    ws2.close();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    removeSessionService(sid);
   });
 });

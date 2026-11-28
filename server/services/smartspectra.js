@@ -16,6 +16,9 @@ export const CognitiveState = {
   COGNITIVE_STRAIN: "COGNITIVE_STRAIN",
 };
 
+export const SESSION_TTL_MS = 15 * 60 * 1000;
+export const MAX_SESSIONS = 200;
+
 // Native SmartSpectra C++ runtime state is process-global; track active owner
 let activeNativeOwner = null;
 
@@ -34,6 +37,11 @@ export class SmartSpectraService extends EventEmitter {
     this._lastFrameTsUs = 0;
     this._lastBlinkDetected = false;
     this._blinkTimestampsMs = [];
+    this._sessionStartMs = 0;
+    this._stopPromise = null;
+    this._destroyPromise = null;
+    this._destroyed = false;
+    this.lastActivityMs = Date.now();
 
     // Current physiological state (biological baselines)
     this.currentVitals = {
@@ -66,7 +74,12 @@ export class SmartSpectraService extends EventEmitter {
     this.initPromise = this._tryInitSdk();
   }
 
+  touch(nowMs = Date.now()) {
+    this.lastActivityMs = nowMs;
+  }
+
   async ensureReady() {
+    this.touch();
     await this.initPromise;
     return this;
   }
@@ -169,6 +182,7 @@ export class SmartSpectraService extends EventEmitter {
   }
 
   setConsent(granted) {
+    this.touch();
     this.hasConsent = Boolean(granted);
     if (!this.hasConsent && this.isActive) {
       this.stopSession();
@@ -177,6 +191,10 @@ export class SmartSpectraService extends EventEmitter {
   }
 
   startSession(options = {}) {
+    this.touch();
+    if (this._destroyed) {
+      throw new Error("Cannot start a destroyed SmartSpectra session.");
+    }
     if (!this.hasConsent) {
       throw new Error(
         "Camera consent must be explicitly granted before starting a sensing session.",
@@ -185,6 +203,7 @@ export class SmartSpectraService extends EventEmitter {
 
     if (this.isActive) return;
     this.isActive = true;
+    this._sessionStartMs = Date.now();
 
     const nativeAvailableForSession =
       this.sdkLoaded &&
@@ -234,6 +253,9 @@ export class SmartSpectraService extends EventEmitter {
 
   _startSimulationLoop() {
     if (this.simulationTimer) return;
+    if (!this._sessionStartMs) {
+      this._sessionStartMs = Date.now();
+    }
     this.currentVitals.sdkMode = "simulation_fallback";
     this.currentVitals.validationStatus = "SIMULATED";
     this.currentVitals.validationHint =
@@ -247,7 +269,9 @@ export class SmartSpectraService extends EventEmitter {
   }
 
   pushFrame(rgbBuffer, width, height, timestampUs) {
+    this.touch();
     if (
+      this._destroyed ||
       !this.isActive ||
       !this.hasConsent ||
       !this.nativeStreamingActive ||
@@ -279,51 +303,83 @@ export class SmartSpectraService extends EventEmitter {
   }
 
   stopSession() {
+    this.touch();
+    const hadActivity =
+      this.isActive ||
+      this.nativeStreamingActive ||
+      Boolean(this.simulationTimer);
+
     this.isActive = false;
+
     if (this.simulationTimer) {
       clearInterval(this.simulationTimer);
       this.simulationTimer = null;
     }
+
     if (this.nativeStreamingActive && this.sdkInstance) {
       this.nativeStreamingActive = false;
       if (activeNativeOwner === this) activeNativeOwner = null;
       try {
         if (typeof this.sdkInstance.stopAsync === "function") {
-          this.sdkInstance.stopAsync().catch((e) => {
-            console.warn("[SmartSpectra] Async stop warning:", e.message);
-          });
-        } else {
+          this._stopPromise = Promise.resolve(this.sdkInstance.stopAsync())
+            .catch((e) => {
+              console.warn("[SmartSpectra] Async stop warning:", e.message);
+            })
+            .finally(() => {
+              this._stopPromise = null;
+            });
+        } else if (typeof this.sdkInstance.stop === "function") {
           this.sdkInstance.stop();
         }
       } catch (err) {
         console.warn("[SmartSpectra] Stop warning:", err.message);
       }
     }
-    console.log("[SmartSpectra] Telemetry session stopped.");
-  }
 
-  async destroy() {
-    this.stopSession();
-    if (this.sdkInstance) {
-      try {
-        if (typeof this.sdkInstance.stopAsync === "function") {
-          await this.sdkInstance.stopAsync();
-        }
-        if (typeof this.sdkInstance.destroy === "function") {
-          await this.sdkInstance.destroy();
-        }
-      } catch {
-        // Ignore teardown errors
-      }
-      this.sdkInstance = null;
+    if (hadActivity) {
+      console.log("[SmartSpectra] Telemetry session stopped.");
     }
   }
 
+  async destroy() {
+    if (this._destroyPromise) {
+      return this._destroyPromise;
+    }
+    this._destroyed = true;
+
+    this._destroyPromise = (async () => {
+      this.stopSession();
+
+      if (this._stopPromise) {
+        await this._stopPromise;
+      }
+
+      if (this.sdkInstance) {
+        const instance = this.sdkInstance;
+        this.sdkInstance = null;
+        this.sdkLoaded = false;
+        try {
+          if (typeof instance.destroy === "function") {
+            await instance.destroy();
+          }
+        } catch {
+          // Ignore teardown errors
+        }
+      }
+
+      this.waveformBuffer = [];
+    })();
+
+    return this._destroyPromise;
+  }
+
   resetSession() {
+    this.touch();
     this.stopSession();
     this.waveformBuffer = [];
     this._blinkTimestampsMs = [];
     this._lastBlinkDetected = false;
+    this._sessionStartMs = 0;
     this.currentVitals.blinksTotal = 0;
     this.currentVitals.blinkRatePerMin = 0;
     this.currentVitals.pulseBpm = 72;
@@ -356,10 +412,13 @@ export class SmartSpectraService extends EventEmitter {
   }
 
   _classifyCognitiveState() {
+    const effectiveApnea =
+      this.currentVitals.apneaDetected && !this.currentVitals.isTalking;
+
     if (
       this.currentVitals.pulseBpm > 85 ||
       this.currentVitals.hrvRmssdMs < 36.0 ||
-      this.currentVitals.apneaDetected
+      effectiveApnea
     ) {
       this.currentVitals.cognitiveState = CognitiveState.COGNITIVE_STRAIN;
       this.currentVitals.strainIndex = Math.min(
@@ -382,20 +441,18 @@ export class SmartSpectraService extends EventEmitter {
   }
 
   _generateTick() {
+    if (this._destroyed) return;
     this.sampleIndex++;
-    const t = this.sampleIndex * 0.033; // seconds
+    const t = this.sampleIndex * 0.033;
 
-    // 1. Simulated Cardiac PPG waveform model
     const hrFreq = (this.currentVitals.pulseBpm / 60.0) * 2 * Math.PI;
     const systolic = Math.sin(hrFreq * t);
     const dicrotic = 0.35 * Math.sin(2 * hrFreq * t + 0.6);
     const ppgWave = Math.max(-1, Math.min(1, systolic + dicrotic));
 
-    // 2. Simulated Respiration curve
     const respFreq = (this.currentVitals.respirationRpm / 60.0) * 2 * Math.PI;
     const respWave = Math.sin(respFreq * t);
 
-    // 3. Biological micro-fluctuations (simulation fallback only)
     if (this.sampleIndex % 30 === 0) {
       const jitterBpm = (Math.random() - 0.5) * 1.5;
       this.currentVitals.pulseBpm = Math.max(
@@ -468,17 +525,47 @@ export class SmartSpectraService extends EventEmitter {
   }
 
   _handleValidationStatus(code, timestampUs, hint) {
-    const label = code === 0 ? "OK" : `VALIDATION_${code}`;
+    if (this._destroyed) return;
+    this.touch();
+    const isValid = code === 0;
+    const label = isValid ? "OK" : `VALIDATION_${code}`;
     this.currentVitals.validationStatus = label;
     this.currentVitals.validationHint = hint || label;
+
+    if (!isValid) {
+      this.waveformBuffer = [];
+      this.currentVitals.pulseConfidence = 0;
+      this.currentVitals.pulseStable = false;
+      this.currentVitals.respirationConfidence = 0;
+      this.currentVitals.respirationStable = false;
+      this.currentVitals.hrvConfidence = 0;
+      this.currentVitals.hrvStable = false;
+      this.currentVitals.apneaDetected = false;
+
+      if (this.isActive) {
+        this.emit("telemetry", {
+          timestamp: Date.now(),
+          timestampUs,
+          sampleIndex: this.sampleIndex,
+          ppgWave: 0,
+          respWave: 0,
+          waveformCleared: true,
+          vitals: this.getCurrentVitals(),
+        });
+      }
+    }
+
     this.emit("validation", {
       code,
+      valid: isValid,
+      waveformCleared: !isValid,
       timestampUs,
       hint: this.currentVitals.validationHint,
     });
   }
 
   _handleSdkError(code, message, retryable) {
+    if (this._destroyed) return;
     console.warn(
       `[SmartSpectra] SDK error (code=${code}, retryable=${retryable}): ${message}`,
     );
@@ -492,7 +579,9 @@ export class SmartSpectraService extends EventEmitter {
   }
 
   _handleNativeSdkMetrics(buf, timestampUs) {
+    if (this._destroyed) return;
     try {
+      this.touch();
       const metrics = this._sdkHelpers?.decodeMetrics
         ? this._sdkHelpers.decodeMetrics(buf)
         : null;
@@ -506,8 +595,45 @@ export class SmartSpectraService extends EventEmitter {
       this.sampleIndex++;
       let ppgWave = 0;
       let respWave = 0;
+      const nowMs = Date.now();
 
-      // 1. Cardio (Pulse Rate, Confidence Gate >= 40, Arterial Pressure Trace, HRV RMSSD)
+      // 1. Facial Dynamics FIRST so vocal motion (`isTalking`) can gate breathing/apnea
+      const face = metrics.face;
+      if (face) {
+        if (Array.isArray(face.talking) && face.talking.length > 0) {
+          const latestTalking = face.talking[face.talking.length - 1];
+          this.currentVitals.isTalking = Boolean(latestTalking.detected);
+          if (this.currentVitals.isTalking) {
+            this.currentVitals.apneaDetected = false;
+          }
+        }
+
+        if (Array.isArray(face.blinking) && face.blinking.length > 0) {
+          const latestBlink = face.blinking[face.blinking.length - 1];
+          const detected = Boolean(latestBlink.detected);
+          if (detected && !this._lastBlinkDetected) {
+            this.currentVitals.blinksTotal += 1;
+            this._blinkTimestampsMs.push(nowMs);
+          }
+          this._lastBlinkDetected = detected;
+        }
+      }
+
+      // Always prune 60s rolling blink window & normalize rate even if face.blinking was omitted in this packet
+      this._blinkTimestampsMs = this._blinkTimestampsMs.filter(
+        (ts) => nowMs - ts <= 60000,
+      );
+      if (this._sessionStartMs || this._blinkTimestampsMs.length > 0) {
+        const elapsedSec = Math.max(
+          15,
+          (nowMs - (this._sessionStartMs || nowMs)) / 1000,
+        );
+        this.currentVitals.blinkRatePerMin = Math.round(
+          (this._blinkTimestampsMs.length / Math.min(60, elapsedSec)) * 60,
+        );
+      }
+
+      // 2. Cardio (Pulse Rate, Confidence Gate >= 40, Arterial Pressure Trace, HRV RMSSD)
       const cardio = metrics.cardio;
       if (cardio) {
         if (Array.isArray(cardio.pulseRate) && cardio.pulseRate.length > 0) {
@@ -554,7 +680,7 @@ export class SmartSpectraService extends EventEmitter {
         }
       }
 
-      // 2. Breathing (Rate, Confidence Gate >= 45, Upper Thoracic Trace, Apnea)
+      // 3. Breathing (Rate, Confidence Gate >= 45, Upper Thoracic Trace, Talking-Gated Apnea)
       const breathing = metrics.breathing;
       if (breathing) {
         if (Array.isArray(breathing.rate) && breathing.rate.length > 0) {
@@ -565,6 +691,7 @@ export class SmartSpectraService extends EventEmitter {
             latestResp.stable || rConf >= 45,
           );
           if (
+            !this.currentVitals.isTalking &&
             typeof latestResp.value === "number" &&
             latestResp.value > 4 &&
             (this.currentVitals.respirationStable || rConf >= 25)
@@ -587,31 +714,9 @@ export class SmartSpectraService extends EventEmitter {
 
         if (Array.isArray(breathing.apnea) && breathing.apnea.length > 0) {
           const latestApnea = breathing.apnea[breathing.apnea.length - 1];
-          this.currentVitals.apneaDetected = Boolean(latestApnea.detected);
-        }
-      }
-
-      // 3. Facial Dynamics (Blinking & Talking)
-      const face = metrics.face;
-      if (face) {
-        if (Array.isArray(face.blinking) && face.blinking.length > 0) {
-          const latestBlink = face.blinking[face.blinking.length - 1];
-          const detected = Boolean(latestBlink.detected);
-          const nowMs = Date.now();
-          if (detected && !this._lastBlinkDetected) {
-            this.currentVitals.blinksTotal += 1;
-            this._blinkTimestampsMs.push(nowMs);
-          }
-          this._lastBlinkDetected = detected;
-          this._blinkTimestampsMs = this._blinkTimestampsMs.filter(
-            (ts) => nowMs - ts <= 60000,
-          );
-          this.currentVitals.blinkRatePerMin = this._blinkTimestampsMs.length;
-        }
-
-        if (Array.isArray(face.talking) && face.talking.length > 0) {
-          const latestTalking = face.talking[face.talking.length - 1];
-          this.currentVitals.isTalking = Boolean(latestTalking.detected);
+          const rawApnea = Boolean(latestApnea.detected);
+          this.currentVitals.apneaDetected =
+            rawApnea && !this.currentVitals.isTalking;
         }
       }
 
@@ -619,7 +724,7 @@ export class SmartSpectraService extends EventEmitter {
       this.currentVitals.lastUpdated = new Date().toISOString();
 
       const payload = {
-        timestamp: Date.now(),
+        timestamp: nowMs,
         timestampUs,
         sampleIndex: this.sampleIndex,
         ppgWave: Math.round(ppgWave * 1000) / 1000,
@@ -644,8 +749,36 @@ export class SmartSpectraService extends EventEmitter {
   }
 }
 
-// Per-session isolation store (prevents cross-user state leakage in web server deployments)
+// Per-session isolation store with TTL sweep & cap (prevents cross-user leakage & memory leaks)
 const sessionRegistry = new Map();
+
+export function sweepExpiredSessions(
+  nowMs = Date.now(),
+  ttlMs = SESSION_TTL_MS,
+) {
+  let removed = 0;
+  for (const [id, svc] of sessionRegistry.entries()) {
+    if (id === "default") continue;
+    if (!svc.isActive && nowMs - svc.lastActivityMs >= ttlMs) {
+      svc.destroy();
+      sessionRegistry.delete(id);
+      removed++;
+    }
+  }
+  return removed;
+}
+
+export function getSessionRegistrySize() {
+  return sessionRegistry.size;
+}
+
+const sessionSweepInterval = setInterval(
+  () => {
+    sweepExpiredSessions();
+  },
+  5 * 60 * 1000,
+);
+sessionSweepInterval.unref();
 
 export function createSmartSpectraSession(
   apiKey = process.env.SMARTSPECTRA_API_KEY,
@@ -657,9 +790,31 @@ export function createSmartSpectraSession(
 export function getSessionService(sessionId = "default") {
   const key = sessionId || "default";
   if (!sessionRegistry.has(key)) {
+    if (sessionRegistry.size >= MAX_SESSIONS) {
+      sweepExpiredSessions();
+    }
+    if (sessionRegistry.size >= MAX_SESSIONS) {
+      let oldestKey = null;
+      let oldestTime = Infinity;
+      for (const [id, svc] of sessionRegistry.entries()) {
+        if (
+          id !== "default" &&
+          !svc.isActive &&
+          svc.lastActivityMs < oldestTime
+        ) {
+          oldestTime = svc.lastActivityMs;
+          oldestKey = id;
+        }
+      }
+      if (oldestKey) {
+        removeSessionService(oldestKey);
+      }
+    }
     sessionRegistry.set(key, createSmartSpectraSession());
   }
-  return sessionRegistry.get(key);
+  const svc = sessionRegistry.get(key);
+  svc.touch();
+  return svc;
 }
 
 export function removeSessionService(sessionId) {

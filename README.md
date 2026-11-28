@@ -193,7 +193,7 @@ Then visit **`http://localhost:5000`**.
 
 ## 🧪 Testing
 
-Run the full API integration and `SmartSpectraService` unit test suite (including protobuf decoding and per-session isolation checks):
+Run the full backend + frontend suite (**23/23 automated tests passing**, covering API contracts, protobuf decoding, per-session isolation, framing geometry, optical engine, and vital state helpers):
 
 ```bash
 npm test

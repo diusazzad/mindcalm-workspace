@@ -45,6 +45,9 @@ const server = http.createServer(app);
 // WebSocket Server for High-Speed 30Hz Waveform & Frame Streaming
 const wss = new WebSocketServer({ server, path: "/ws/vitals" });
 
+const activeSessionSockets = new Map();
+const pendingCleanupTimers = new Map();
+
 // Per-client isolated telemetry & optional native frame ingestion
 wss.on("connection", async (ws, req) => {
   let sessionId = "default";
@@ -55,7 +58,64 @@ wss.on("connection", async (ws, req) => {
     sessionId = "default";
   }
 
-  const sessionService = await getSessionService(sessionId).ensureReady();
+  // Cancel any pending teardown if the client reconnected quickly (e.g. React 18 StrictMode)
+  if (pendingCleanupTimers.has(sessionId)) {
+    clearTimeout(pendingCleanupTimers.get(sessionId));
+    pendingCleanupTimers.delete(sessionId);
+  }
+
+  if (!activeSessionSockets.has(sessionId)) {
+    activeSessionSockets.set(sessionId, new Set());
+  }
+  activeSessionSockets.get(sessionId).add(ws);
+
+  let sessionService = null;
+  let telemetryHandler = null;
+  let validationHandler = null;
+
+  const cleanupSocket = () => {
+    if (sessionService && telemetryHandler) {
+      sessionService.off("telemetry", telemetryHandler);
+    }
+    if (sessionService && validationHandler) {
+      sessionService.off("validation", validationHandler);
+    }
+
+    const sockets = activeSessionSockets.get(sessionId);
+    if (sockets) {
+      sockets.delete(ws);
+      if (sockets.size === 0) {
+        activeSessionSockets.delete(sessionId);
+      }
+    }
+
+    if (
+      sessionId !== "default" &&
+      (!activeSessionSockets.has(sessionId) ||
+        activeSessionSockets.get(sessionId).size === 0)
+    ) {
+      if (pendingCleanupTimers.has(sessionId)) {
+        clearTimeout(pendingCleanupTimers.get(sessionId));
+      }
+      const timer = setTimeout(() => {
+        pendingCleanupTimers.delete(sessionId);
+        const currentSockets = activeSessionSockets.get(sessionId);
+        if (!currentSockets || currentSockets.size === 0) {
+          removeSessionService(sessionId);
+        }
+      }, 1500);
+      timer.unref?.();
+      pendingCleanupTimers.set(sessionId, timer);
+    }
+  };
+
+  ws.once("close", cleanupSocket);
+
+  sessionService = await getSessionService(sessionId).ensureReady();
+  if (ws.readyState !== ws.OPEN) {
+    cleanupSocket();
+    return;
+  }
 
   // Send initial session & SDK mode state
   ws.send(
@@ -68,7 +128,7 @@ wss.on("connection", async (ws, req) => {
     }),
   );
 
-  const telemetryHandler = (data) => {
+  telemetryHandler = (data) => {
     if (ws.readyState === ws.OPEN) {
       ws.send(
         JSON.stringify({
@@ -79,7 +139,7 @@ wss.on("connection", async (ws, req) => {
     }
   };
 
-  const validationHandler = (validation) => {
+  validationHandler = (validation) => {
     if (ws.readyState === ws.OPEN) {
       ws.send(
         JSON.stringify({
@@ -111,14 +171,6 @@ wss.on("connection", async (ws, req) => {
       }
     } catch {
       // Ignore malformed client payloads
-    }
-  });
-
-  ws.on("close", () => {
-    sessionService.off("telemetry", telemetryHandler);
-    sessionService.off("validation", validationHandler);
-    if (sessionId !== "default") {
-      removeSessionService(sessionId);
     }
   });
 });
