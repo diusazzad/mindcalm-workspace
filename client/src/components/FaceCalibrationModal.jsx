@@ -1,30 +1,34 @@
-import React, { useRef, useEffect, useState } from "react";
+﻿import React, { useRef, useEffect, useState } from "react";
+import { Scan, ShieldCheck, CheckCircle, X, Eye, Target } from "lucide-react";
+import { useCameraStream } from "../hooks/useCameraStream";
 import {
-  Scan,
-  ShieldCheck,
-  CheckCircle,
-  AlertTriangle,
-  X,
-  Play,
-  RotateCcw,
-  Sparkles,
-  Eye,
-  Target,
-} from "lucide-react";
+  ANATOMICAL_LANDMARKS,
+  analyzeSkinMorphology,
+  computeDynamicGuideDimensions,
+} from "../utils/framingGeometry";
+import { normalizeCalibrationProfile } from "../utils/vitalsHelpers";
+
+const EMPTY_ACC = () => ({
+  samples: 0,
+  ratios: [],
+  widths: [],
+  heights: [],
+  shoulders: [],
+});
 
 export default function FaceCalibrationModal({
   isOpen,
   onClose,
   onCalibrationComplete,
 }) {
-  const videoRef = useRef(null);
   const canvasRef = useRef(null);
-  const [stream, setStream] = useState(null);
-  const [cameraError, setCameraError] = useState(null);
+  const { videoRef, stream, stopStream } = useCameraStream({
+    enabled: isOpen,
+  });
 
   // Scanning State
   const [isScanning, setIsScanning] = useState(false);
-  const [scanProgress, setScanProgress] = useState(0); // 0 to 100
+  const [scanProgress, setScanProgress] = useState(0);
   const [scanSecondsLeft, setScanSecondsLeft] = useState(5);
   const [isScanSuccess, setIsScanSuccess] = useState(false);
 
@@ -35,92 +39,26 @@ export default function FaceCalibrationModal({
     headWidthPx: 0,
     headHeightPx: 0,
     shoulderSpan: 0,
-    eyeLevelPct: 46,
-    noseLevelPct: 64,
-    mouthLevelPct: 80,
-    neckLevelPct: 96,
+    ...ANATOMICAL_LANDMARKS,
   });
 
   const animRef = useRef(null);
-  const sampleAccRef = useRef({
-    samples: 0,
-    ratios: [],
-    widths: [],
-    heights: [],
-    shoulders: [],
-    eyeLevels: [],
-    mouthLevels: [],
-    neckLevels: [],
-  });
+  const sampleAccRef = useRef(EMPTY_ACC());
 
-  // Open camera when modal opens
   useEffect(() => {
-    let activeStream = null;
-
     if (isOpen) {
       setIsScanning(false);
       setScanProgress(0);
       setScanSecondsLeft(5);
       setIsScanSuccess(false);
-      sampleAccRef.current = {
-        samples: 0,
-        ratios: [],
-        widths: [],
-        heights: [],
-        shoulders: [],
-        eyeLevels: [],
-        mouthLevels: [],
-        neckLevels: [],
-      };
-
-      navigator.mediaDevices
-        ?.getUserMedia({
-          video: {
-            width: { ideal: 640 },
-            height: { ideal: 480 },
-            facingMode: "user",
-          },
-          audio: false,
-        })
-        .then((mediaStream) => {
-          activeStream = mediaStream;
-          setStream(mediaStream);
-          setCameraError(null);
-          if (videoRef.current) {
-            videoRef.current.srcObject = mediaStream;
-            videoRef.current.onloadedmetadata = () => {
-              videoRef.current
-                .play()
-                .catch((e) => console.warn("Video play error:", e));
-            };
-          }
-        })
-        .catch((err) => {
-          console.warn("Camera error:", err);
-          setCameraError(err.message || "Camera permission denied");
-        });
-    } else {
-      if (stream) {
-        stream.getTracks().forEach((track) => track.stop());
-        setStream(null);
-      }
-      if (animRef.current) {
-        cancelAnimationFrame(animRef.current);
-        animRef.current = null;
-      }
+      sampleAccRef.current = EMPTY_ACC();
+    } else if (animRef.current) {
+      cancelAnimationFrame(animRef.current);
+      animRef.current = null;
     }
-
-    return () => {
-      if (activeStream) {
-        activeStream.getTracks().forEach((track) => track.stop());
-      }
-      if (animRef.current) {
-        cancelAnimationFrame(animRef.current);
-      }
-    };
   }, [isOpen]);
 
-  // Frame processing loop for head & shoulder detection
+  // Frame processing loop for head & shoulder detection using shared geometry utility
   useEffect(() => {
     if (!isOpen || !stream) return;
 
@@ -139,120 +77,26 @@ export default function FaceCalibrationModal({
           ctx.drawImage(videoRef.current, 0, 0, 320, 240);
           try {
             const frameData = ctx.getImageData(0, 0, 320, 240);
-            const pixels = frameData.data;
+            const morph = analyzeSkinMorphology(frameData.data, 320, 240);
 
-            // Skin chrominance scan to locate head and shoulder bounds
-            const rowStats = {};
-            let totalSkin = 0;
-
-            for (let y = 15; y < 225; y += 4) {
-              rowStats[y] = { count: 0, minX: 320, maxX: 0 };
-              for (let x = 30; x < 290; x += 4) {
-                const idx = (y * 320 + x) * 4;
-                const r = pixels[idx];
-                const g = pixels[idx + 1];
-                const b = pixels[idx + 2];
-
-                const yVal = 0.299 * r + 0.587 * g + 0.114 * b;
-                const cb = 128 - 0.168736 * r - 0.331264 * g + 0.5 * b;
-                const cr = 128 + 0.5 * r - 0.418688 * g - 0.081312 * b;
-
-                if (
-                  cr >= 130 &&
-                  cr <= 175 &&
-                  cb >= 75 &&
-                  cb <= 130 &&
-                  yVal >= 25 &&
-                  yVal <= 245
-                ) {
-                  totalSkin++;
-                  rowStats[y].count++;
-                  if (x < rowStats[y].minX) rowStats[y].minX = x;
-                  if (x > rowStats[y].maxX) rowStats[y].maxX = x;
-                }
-              }
-            }
-
-            const faceFound = totalSkin > 140;
-            if (faceFound) {
-              // 1. Top of head
-              let headTopY = 240;
-              for (let y = 15; y < 225; y += 4) {
-                if (rowStats[y].count >= 3) {
-                  headTopY = y;
-                  break;
-                }
-              }
-
-              // 2. Scan face rows, stopping before shoulder flare
-              let maxFaceW = 0;
-              let faceMinX = 320;
-              let faceMaxX = 0;
-              let chinY = Math.min(220, headTopY + 120);
-
-              for (let y = headTopY; y < 225; y += 4) {
-                if (rowStats[y].count >= 3) {
-                  const w = rowStats[y].maxX - rowStats[y].minX;
-                  if (maxFaceW > 55 && w > maxFaceW * 1.35) {
-                    chinY = y;
-                    break;
-                  }
-                  if (w > maxFaceW) {
-                    maxFaceW = w;
-                  }
-                  if (rowStats[y].minX < faceMinX) faceMinX = rowStats[y].minX;
-                  if (rowStats[y].maxX > faceMaxX) faceMaxX = rowStats[y].maxX;
-                  chinY = y;
-                }
-              }
-
-              const headW = Math.max(
-                60,
-                Math.min(180, maxFaceW || faceMaxX - faceMinX),
-              );
-              const rawH = Math.max(70, chinY - headTopY);
-              const boundedRatio = Math.max(
-                1.25,
-                Math.min(1.45, Math.round((rawH / headW) * 100) / 100),
-              );
-              const headH = Math.round(headW * boundedRatio);
-
-              // 3. Scan shoulder rows
-              let minShoulderX = 320;
-              let maxShoulderX = 0;
-              for (let y = chinY; y < 235; y += 4) {
-                if (rowStats[y]?.count >= 3) {
-                  if (rowStats[y].minX < minShoulderX)
-                    minShoulderX = rowStats[y].minX;
-                  if (rowStats[y].maxX > maxShoulderX)
-                    maxShoulderX = rowStats[y].maxX;
-                }
-              }
-              const shoulderSpan = Math.max(
-                Math.round(headW * 2.2),
-                maxShoulderX - minShoulderX,
-              );
-
+            if (morph.detected) {
               setMetrics((prev) => ({
                 ...prev,
                 faceDetected: true,
-                headRatio: boundedRatio,
-                headWidthPx: headW,
-                headHeightPx: headH,
-                shoulderSpan,
-                eyeLevelPct: 46,
-                noseLevelPct: 64,
-                mouthLevelPct: 80,
-                neckLevelPct: 96,
+                headRatio: morph.headRatio,
+                headWidthPx: morph.faceW,
+                headHeightPx: morph.faceH,
+                shoulderSpan: morph.shoulderSpan,
+                ...ANATOMICAL_LANDMARKS,
               }));
 
               if (isScanning && !isScanSuccess) {
                 const acc = sampleAccRef.current;
                 acc.samples++;
-                acc.ratios.push(boundedRatio);
-                acc.widths.push(headW);
-                acc.heights.push(headH);
-                acc.shoulders.push(shoulderSpan);
+                acc.ratios.push(morph.headRatio);
+                acc.widths.push(morph.faceW);
+                acc.heights.push(morph.faceH);
+                acc.shoulders.push(morph.shoulderSpan);
               }
             } else {
               setMetrics((prev) => ({ ...prev, faceDetected: false }));
@@ -273,42 +117,29 @@ export default function FaceCalibrationModal({
         cancelAnimationFrame(animRef.current);
       }
     };
-  }, [isOpen, stream, isScanning, isScanSuccess]);
+  }, [isOpen, stream, isScanning, isScanSuccess, videoRef]);
 
-  // 5-second calibration timer
+  // 5-second calibration timer (StrictMode-safe: side-effect isolated in dedicated effect)
   useEffect(() => {
-    let timer = null;
-    if (isScanning && !isScanSuccess) {
-      timer = setInterval(() => {
-        setScanSecondsLeft((prev) => {
-          if (prev <= 1) {
-            clearInterval(timer);
-            completeScan();
-            return 0;
-          }
-          return prev - 1;
-        });
-
-        setScanProgress((prev) => Math.min(100, prev + 20));
-      }, 1000);
-    }
+    if (!isScanning || isScanSuccess) return undefined;
+    const timer = setInterval(() => {
+      setScanSecondsLeft((prev) => Math.max(0, prev - 1));
+      setScanProgress((prev) => Math.min(100, prev + 20));
+    }, 1000);
     return () => clearInterval(timer);
   }, [isScanning, isScanSuccess]);
+
+  useEffect(() => {
+    if (isScanning && !isScanSuccess && scanSecondsLeft === 0) {
+      completeScan();
+    }
+  }, [isScanning, isScanSuccess, scanSecondsLeft]);
 
   const handleStartScanning = () => {
     setScanProgress(0);
     setScanSecondsLeft(5);
     setIsScanSuccess(false);
-    sampleAccRef.current = {
-      samples: 0,
-      ratios: [],
-      widths: [],
-      heights: [],
-      shoulders: [],
-      eyeLevels: [],
-      mouthLevels: [],
-      neckLevels: [],
-    };
+    sampleAccRef.current = EMPTY_ACC();
     setIsScanning(true);
   };
 
@@ -317,53 +148,27 @@ export default function FaceCalibrationModal({
     setIsScanSuccess(true);
     setScanProgress(100);
 
-    const acc = sampleAccRef.current;
-    const avgRatio =
-      acc.ratios.length > 0
-        ? acc.ratios.reduce((a, b) => a + b, 0) / acc.ratios.length
-        : 1.35;
-    const avgWidth =
-      acc.widths.length > 0
-        ? acc.widths.reduce((a, b) => a + b, 0) / acc.widths.length
-        : 120;
-    const avgHeight =
-      acc.heights.length > 0
-        ? acc.heights.reduce((a, b) => a + b, 0) / acc.heights.length
-        : 160;
-    const avgShoulder =
-      acc.shoulders.length > 0
-        ? acc.shoulders.reduce((a, b) => a + b, 0) / acc.shoulders.length
-        : 260;
-
-    const clampedRatio = Math.max(
-      1.25,
-      Math.min(1.45, Math.round(avgRatio * 100) / 100),
-    );
-
+    const profile = normalizeCalibrationProfile(sampleAccRef.current);
     setMetrics({
       faceDetected: true,
-      headRatio: clampedRatio,
-      headWidthPx: Math.round(avgWidth),
-      headHeightPx: Math.round(avgWidth * clampedRatio),
-      shoulderSpan: Math.round(avgShoulder),
-      eyeLevelPct: 46,
-      noseLevelPct: 64,
-      mouthLevelPct: 80,
-      neckLevelPct: 96,
+      ...profile,
     });
   };
 
+  const handleCloseCleanly = () => {
+    stopStream();
+    onClose();
+  };
+
   const handleApplyCalibration = () => {
+    stopStream();
     if (onCalibrationComplete) {
       onCalibrationComplete({
         headRatio: metrics.headRatio || 1.35,
         headWidthPx: metrics.headWidthPx || 120,
         headHeightPx: metrics.headHeightPx || 162,
         shoulderSpan: metrics.shoulderSpan || 260,
-        eyeLevelPct: 46,
-        noseLevelPct: 64,
-        mouthLevelPct: 80,
-        neckLevelPct: 96,
+        ...ANATOMICAL_LANDMARKS,
       });
     }
     onClose();
@@ -371,12 +176,18 @@ export default function FaceCalibrationModal({
 
   if (!isOpen) return null;
 
-  // Dynamic Guide Oval Sizing (scales in real-time with user's detected head size)
-  const modalGuideW =
-    metrics.faceDetected && metrics.headWidthPx
-      ? Math.round(Math.min(210, Math.max(125, metrics.headWidthPx * 1.15)))
-      : 155;
-  const modalGuideH = Math.round(modalGuideW * (metrics.headRatio || 1.35));
+  const { guideWidth: modalGuideW, guideHeight: modalGuideH } =
+    computeDynamicGuideDimensions({
+      calibratedProfile: metrics.faceDetected
+        ? {
+            headRatio: metrics.headRatio,
+            headWidthPx: metrics.headWidthPx,
+          }
+        : null,
+      defaultWidth: 155,
+      minWidth: 125,
+      maxWidth: 210,
+    });
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/90 backdrop-blur-md animate-in fade-in duration-200">
@@ -397,7 +208,7 @@ export default function FaceCalibrationModal({
             </div>
           </div>
           <button
-            onClick={onClose}
+            onClick={handleCloseCleanly}
             className="p-1 rounded-lg hover:bg-slate-800 text-slate-400 hover:text-white transition-colors"
           >
             <X className="h-5 w-5" />
@@ -434,17 +245,14 @@ export default function FaceCalibrationModal({
                           : "border-slate-500/50 bg-slate-900/30"
                   }`}
                 >
-                  {/* Horizontal Scanning Laser Bar */}
                   {isScanning && (
                     <div className="absolute inset-x-6 h-1 bg-gradient-to-r from-transparent via-cyan-300 to-transparent animate-pulse shadow-[0_0_15px_#22d3ee] top-1/2 -translate-y-1/2 z-20" />
                   )}
 
-                  {/* 1. Top of Head Label */}
                   <div className="absolute top-2 left-1/2 -translate-x-1/2 text-[8px] font-mono font-bold text-cyan-300 bg-slate-950/85 px-2 py-0.5 rounded border border-cyan-800/60 z-10 whitespace-nowrap">
                     TOP OF HEAD
                   </div>
 
-                  {/* 2. Calibration Status Badge (Positioned at 22% in upper forehead zone) */}
                   <div className="absolute top-[22%] left-1/2 -translate-x-1/2 -translate-y-1/2 z-10 whitespace-nowrap">
                     {isScanSuccess ? (
                       <div className="flex items-center space-x-1 bg-slate-950/90 px-2.5 py-0.5 rounded-lg border border-emerald-500/70 shadow-lg">
@@ -468,22 +276,20 @@ export default function FaceCalibrationModal({
                     )}
                   </div>
 
-                  {/* 3. Anatomical Eye Plane Reticle (Positioned at precisely 46% - directly over real eyes) */}
+                  {/* Eye Plane Reticle (46%) */}
                   <div className="absolute top-[46%] left-0 right-0 -translate-y-1/2 flex justify-between px-3 z-10">
-                    {/* Left Eye Symbol */}
                     <div className="flex items-center space-x-1 px-1.5 py-0.5 rounded-full border border-cyan-400 bg-cyan-950/80 text-cyan-300 text-[7.5px] font-mono shadow-[0_0_8px_rgba(6,182,212,0.4)]">
                       <Eye className="h-3 w-3 text-cyan-300 animate-pulse" />
                       <span>EYE-L</span>
                     </div>
 
-                    {/* Right Eye Symbol */}
                     <div className="flex items-center space-x-1 px-1.5 py-0.5 rounded-full border border-cyan-400 bg-cyan-950/80 text-cyan-300 text-[7.5px] font-mono shadow-[0_0_8px_rgba(6,182,212,0.4)]">
                       <Eye className="h-3 w-3 text-cyan-300 animate-pulse" />
                       <span>EYE-R</span>
                     </div>
                   </div>
 
-                  {/* 4. Anatomical Nose Apex Marker (Positioned at precisely 64% - right over nasal apex) */}
+                  {/* Nose Apex Marker (64%) */}
                   <div className="absolute top-[64%] left-1/2 -translate-x-1/2 -translate-y-1/2 flex flex-col items-center justify-center z-10">
                     <div className="w-5 h-5 border border-cyan-400 rounded-full flex items-center justify-center bg-cyan-950/85 shadow-[0_0_8px_rgba(6,182,212,0.5)]">
                       <Target
@@ -496,7 +302,6 @@ export default function FaceCalibrationModal({
                     </span>
                   </div>
 
-                  {/* 5. Chin & Jawline Tag (Positioned at 94% near base) */}
                   <div className="absolute bottom-2 left-1/2 -translate-x-1/2 text-[7.5px] font-mono text-slate-400 bg-slate-950/85 px-2 py-0.5 rounded border border-slate-700 z-10 whitespace-nowrap">
                     CHIN & JAWLINE
                   </div>
@@ -512,14 +317,13 @@ export default function FaceCalibrationModal({
                   </span>
                 </div>
 
-                {/* Natural Sloping Shoulders Contour (Trapezius Curved Wings) */}
+                {/* Natural Sloping Shoulders Contour */}
                 <div className="w-full relative -mt-3 pointer-events-none z-0 px-1">
                   <svg
                     className="w-full h-12 overflow-visible"
                     viewBox="0 0 320 48"
                     preserveAspectRatio="none"
                   >
-                    {/* Left Shoulder Natural Downward Curve */}
                     <path
                       d="M 125 4 C 100 8, 45 22, 0 38"
                       fill="none"
@@ -531,7 +335,6 @@ export default function FaceCalibrationModal({
                       strokeWidth="2.5"
                       strokeDasharray="5 3"
                     />
-                    {/* Right Shoulder Natural Downward Curve */}
                     <path
                       d="M 195 4 C 220 8, 275 22, 320 38"
                       fill="none"
@@ -545,17 +348,12 @@ export default function FaceCalibrationModal({
                     />
                   </svg>
 
-                  {/* Left Shoulder Floating Badge */}
                   <div className="absolute left-2 bottom-2 bg-slate-950/90 text-cyan-300 text-[7px] font-mono font-bold px-2 py-0.5 rounded border border-cyan-600/60 shadow-md">
                     SHOULDER-L
                   </div>
-
-                  {/* Sternum / Thoracic Anchor */}
                   <div className="absolute left-1/2 -translate-x-1/2 bottom-1 bg-cyan-950/80 text-cyan-300 text-[6.5px] font-mono font-bold px-2 py-0.5 rounded border border-cyan-700/60">
                     THORACIC
                   </div>
-
-                  {/* Right Shoulder Floating Badge */}
                   <div className="absolute right-2 bottom-2 bg-slate-950/90 text-cyan-300 text-[7px] font-mono font-bold px-2 py-0.5 rounded border border-cyan-600/60 shadow-md">
                     SHOULDER-R
                   </div>
@@ -610,7 +408,6 @@ export default function FaceCalibrationModal({
             </div>
           </div>
 
-          {/* Progress Bar during Scanning */}
           {isScanning && (
             <div className="space-y-1.5">
               <div className="w-full bg-slate-800 h-2 rounded-full overflow-hidden">
@@ -670,3 +467,4 @@ export default function FaceCalibrationModal({
     </div>
   );
 }
+

@@ -9,6 +9,7 @@ import {
   AlertTriangle,
   CheckCircle,
 } from "lucide-react";
+import { isPulseReady } from "../utils/vitalsHelpers";
 
 const STATE_CONFIG = {
   CALM_FLOW: {
@@ -78,7 +79,7 @@ export default function VitalsHUD({
   const stateMeta = STATE_CONFIG[cognitiveStateKey] || STATE_CONFIG.STANDBY;
   const isEyeStrainRisk = isMeasuring && (vitals?.eye_strain_risk ?? false);
   const isFaceTalking = isMeasuring && (vitals?.is_talking ?? false);
-  const isPulseStable = isMeasuring && pulseConfidence >= 40;
+  const isPulseStable = isPulseReady({ isMeasuring, pulseConfidence });
 
   return (
     <div className="space-y-4">

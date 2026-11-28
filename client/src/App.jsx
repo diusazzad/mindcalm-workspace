@@ -8,6 +8,10 @@ import SoundscapeController from "./components/SoundscapeController";
 import ConsentGateModal from "./components/ConsentGateModal";
 import FaceCalibrationModal from "./components/FaceCalibrationModal";
 import {
+  classifyOpticalCognitiveState,
+  getStressIndexFromState,
+} from "./utils/vitalsHelpers";
+import {
   Play,
   Square,
   RefreshCw,
@@ -67,6 +71,23 @@ export default function App() {
   const sessionTimerRef = useRef(null);
   const lastOpticalTimeRef = useRef(0);
 
+  // Refs synced cleanly so persistent WebSocket listener never reconnects on state flips
+  const isSessionActiveRef = useRef(isSessionActive);
+  const isHumanDetectedRef = useRef(isHumanDetected);
+  const sdkModeRef = useRef(sdkMode);
+
+  useEffect(() => {
+    isSessionActiveRef.current = isSessionActive;
+  }, [isSessionActive]);
+
+  useEffect(() => {
+    isHumanDetectedRef.current = isHumanDetected;
+  }, [isHumanDetected]);
+
+  useEffect(() => {
+    sdkModeRef.current = sdkMode;
+  }, [sdkMode]);
+
   const apiHeaders = useCallback(
     (extra = {}) => ({
       "x-session-id": sessionIdRef.current,
@@ -100,22 +121,24 @@ export default function App() {
       .catch((e) => console.error("Initial vitals error:", e));
   }, [apiHeaders]);
 
-  // WebSocket for Live Physiological Telemetry (per-session isolated)
+  // Persistent per-session WebSocket connection (never torn down mid-session on alignment/start flips)
   useEffect(() => {
+    let isCancelled = false;
     const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
     const wsUrl = `${protocol}//${window.location.host}/ws/vitals?sessionId=${encodeURIComponent(sessionIdRef.current)}`;
     const socket = new WebSocket(wsUrl);
     wsRef.current = socket;
 
     socket.onopen = () => {
-      setIsConnected(true);
+      if (!isCancelled) setIsConnected(true);
     };
 
     socket.onclose = () => {
-      setIsConnected(false);
+      if (!isCancelled) setIsConnected(false);
     };
 
     socket.onmessage = (event) => {
+      if (isCancelled) return;
       try {
         const msg = JSON.parse(event.data);
         if (msg.type === "vitals" && msg.data) {
@@ -129,34 +152,52 @@ export default function App() {
             setValidationHint(v.validationHint);
           }
 
+          if (d.waveformCleared) {
+            setPpgHistory([]);
+            setRespHistory([]);
+            setVitals((prev) => ({
+              ...prev,
+              pulse_bpm: 0,
+              pulse_confidence: 0,
+              respiration_rpm: 0,
+            }));
+            return;
+          }
+
           const isOpticalActive =
             Date.now() - lastOpticalTimeRef.current < 2000;
 
           if (
-            isSessionActive &&
+            isSessionActiveRef.current &&
             v.sdkMode === "native_smartspectra_v3.4" &&
             (v.pulseConfidence > 0 || v.respirationConfidence > 0)
           ) {
-            // Native Presage SmartSpectra decoded protobuf vitals
             if (typeof d.ppgWave === "number") {
               setPpgHistory((prev) => [...prev.slice(-119), d.ppgWave]);
             }
             if (typeof d.respWave === "number") {
               setRespHistory((prev) => [...prev.slice(-119), d.respWave]);
             }
-            setVitals((prev) => ({
-              ...prev,
-              pulse_bpm: v.pulseBpm || prev.pulse_bpm,
-              pulse_confidence: v.pulseConfidence ?? prev.pulse_confidence,
-              hrv_rmssd_ms: v.hrvRmssdMs ?? prev.hrv_rmssd_ms,
-              respiration_rpm: v.respirationRpm || prev.respiration_rpm,
-              blink_rate_cpm: v.blinkRatePerMin ?? prev.blink_rate_cpm,
-              blinks_total: v.blinksTotal ?? prev.blinks_total,
-              is_talking: Boolean(v.isTalking),
-              cognitive_state: v.cognitiveState || prev.cognitive_state,
-            }));
-          } else if (isSessionActive && isHumanDetected && isOpticalActive) {
-            // Sync HRV autonomic tone from backend stream when browser optical engine drives camera
+            setVitals((prev) => {
+              const nextBlinkRate = v.blinkRatePerMin ?? prev.blink_rate_cpm;
+              return {
+                ...prev,
+                pulse_bpm: v.pulseBpm || prev.pulse_bpm,
+                pulse_confidence: v.pulseConfidence ?? prev.pulse_confidence,
+                hrv_rmssd_ms: v.hrvRmssdMs ?? prev.hrv_rmssd_ms,
+                respiration_rpm: v.respirationRpm || prev.respiration_rpm,
+                blink_rate_cpm: nextBlinkRate,
+                blinks_total: v.blinksTotal ?? prev.blinks_total,
+                eye_strain_risk: nextBlinkRate > 0 && nextBlinkRate < 12,
+                is_talking: Boolean(v.isTalking),
+                cognitive_state: v.cognitiveState || prev.cognitive_state,
+              };
+            });
+          } else if (
+            isSessionActiveRef.current &&
+            isHumanDetectedRef.current &&
+            isOpticalActive
+          ) {
             setVitals((prev) => ({
               ...prev,
               hrv_rmssd_ms: v.hrvRmssdMs ?? d.hrv_rmssd_ms ?? prev.hrv_rmssd_ms,
@@ -167,8 +208,20 @@ export default function App() {
           if (msg.sdk_mode) {
             setSdkMode(msg.sdk_mode);
           }
-        } else if (msg.type === "validation_status" && msg.data?.hint) {
-          setValidationHint(msg.data.hint);
+        } else if (msg.type === "validation_status") {
+          if (msg.data?.hint) {
+            setValidationHint(msg.data.hint);
+          }
+          if (msg.data?.waveformCleared) {
+            setPpgHistory([]);
+            setRespHistory([]);
+            setVitals((prev) => ({
+              ...prev,
+              pulse_bpm: 0,
+              pulse_confidence: 0,
+              respiration_rpm: 0,
+            }));
+          }
         }
       } catch (e) {
         console.error("WS parse error:", e);
@@ -176,15 +229,21 @@ export default function App() {
     };
 
     return () => {
-      socket.close();
+      isCancelled = true;
+      if (
+        socket.readyState === WebSocket.OPEN ||
+        socket.readyState === WebSocket.CONNECTING
+      ) {
+        socket.close();
+      }
     };
-  }, [isSessionActive, isHumanDetected]);
+  }, []);
 
   // Stream downscaled RGB frames over WebSocket only when server Native SDK pipeline is active
   const handleSendFrame = useCallback(
     (rgbBase64, width, height, timestampUs) => {
       if (
-        sdkMode === "native_smartspectra_v3.4" &&
+        sdkModeRef.current === "native_smartspectra_v3.4" &&
         wsRef.current &&
         wsRef.current.readyState === WebSocket.OPEN
       ) {
@@ -199,7 +258,7 @@ export default function App() {
         );
       }
     },
-    [sdkMode],
+    [],
   );
 
   // Optical Telemetry Callback from CameraPreviewHUD
@@ -210,8 +269,16 @@ export default function App() {
     const isLockedAndAligned = Boolean(telemetry.isAligned);
     setIsHumanDetected(isLockedAndAligned);
 
+    // When native backend SDK drives metrics, browser engine only tracks framing alignment
+    if (sdkModeRef.current === "native_smartspectra_v3.4") {
+      if (!isLockedAndAligned) {
+        setPpgHistory([]);
+        setRespHistory([]);
+      }
+      return;
+    }
+
     if (isLockedAndAligned) {
-      // 1. Real optical waveforms (30Hz real-time)
       if (typeof telemetry.ppgWave === "number") {
         setPpgHistory((prev) => [...prev.slice(-119), telemetry.ppgWave]);
       }
@@ -219,23 +286,12 @@ export default function App() {
         setRespHistory((prev) => [...prev.slice(-119), telemetry.respWave]);
       }
 
-      // 2. Real optical vitals update
       setVitals((prev) => {
-        let cognitive = prev.cognitive_state;
-        if (
-          telemetry.blinkRateCpm < 11 ||
-          (telemetry.respirationRpm && telemetry.respirationRpm > 20)
-        ) {
-          cognitive = "COGNITIVE_STRAIN";
-        } else if (
-          telemetry.respirationRpm &&
-          telemetry.respirationRpm <= 15 &&
-          telemetry.blinkRateCpm >= 14
-        ) {
-          cognitive = "CALM_FLOW";
-        } else {
-          cognitive = "DEEP_FOCUS";
-        }
+        const cognitive = classifyOpticalCognitiveState({
+          blinkRateCpm: telemetry.blinkRateCpm,
+          respirationRpm: telemetry.respirationRpm,
+          isTalking: telemetry.isTalking,
+        });
 
         return {
           ...prev,
@@ -250,7 +306,6 @@ export default function App() {
         };
       });
     } else {
-      // No human detected / out of frame: zero waveforms
       setPpgHistory([]);
       setRespHistory([]);
     }
@@ -286,7 +341,6 @@ export default function App() {
         const data = await res.json();
         if (data.sdkMode || data.mode) setSdkMode(data.sdkMode || data.mode);
         setIsConsentGranted(true);
-        // Prompt mandatory head & shoulder framing calibration right after granting consent
         setIsCalibrationModalOpen(true);
       }
     } catch (e) {
@@ -322,7 +376,6 @@ export default function App() {
     }
   };
 
-  // Start Telemetry: Mandatory 5-Second Head & Shoulder Framing Scan
   const handleStartSession = async () => {
     if (!isConsentGranted) {
       setIsConsentModalOpen(true);
@@ -539,13 +592,7 @@ export default function App() {
           </div>
           <div className="lg:col-span-5 flex flex-col">
             <SoundscapeController
-              stressIndex={
-                vitals.cognitive_state === "COGNITIVE_STRAIN"
-                  ? 80
-                  : vitals.cognitive_state === "DEEP_FOCUS"
-                    ? 45
-                    : 20
-              }
+              stressIndex={getStressIndexFromState(vitals.cognitive_state)}
               isMuted={isMuted}
             />
           </div>
@@ -572,7 +619,6 @@ export default function App() {
         </div>
       </footer>
 
-      {/* Explicit Opt-In Consent Gate Modal */}
       <ConsentGateModal
         isOpen={isConsentModalOpen}
         onClose={() => setIsConsentModalOpen(false)}
@@ -581,7 +627,6 @@ export default function App() {
         isConsentGranted={isConsentGranted}
       />
 
-      {/* 5-Second Head, Nose & Shoulder Framing Calibration Modal */}
       <FaceCalibrationModal
         isOpen={isCalibrationModalOpen}
         onClose={() => setIsCalibrationModalOpen(false)}
