@@ -53,3 +53,8 @@ export function normalizeCalibrationProfile(acc = {}) {
     ...ANATOMICAL_LANDMARKS,
   };
 }
+
+export function computeReconnectDelayMs(attempt, baseMs = 1500, maxMs = 15000) {
+  const safeAttempt = Math.max(0, Math.floor(Number(attempt) || 0));
+  return Math.min(maxMs, baseMs * Math.pow(2, Math.min(safeAttempt, 6)));
+}
