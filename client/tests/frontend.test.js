@@ -12,6 +12,7 @@ import {
   classifyOpticalCognitiveState,
   getStressIndexFromState,
   normalizeCalibrationProfile,
+  computeReconnectDelayMs,
 } from "../src/utils/vitalsHelpers.js";
 import { OpticalEngine } from "../src/services/opticalEngine.js";
 
@@ -106,6 +107,10 @@ describe("Frontend Framing Geometry & Vitals Helpers", () => {
       "CALM_FLOW",
     );
     assert.equal(getStressIndexFromState("COGNITIVE_STRAIN"), 80);
+    assert.equal(computeReconnectDelayMs(0), 1500);
+    assert.equal(computeReconnectDelayMs(1), 3000);
+    assert.equal(computeReconnectDelayMs(2), 6000);
+    assert.equal(computeReconnectDelayMs(5), 15000);
   });
 
   test("normalizeCalibrationProfile averages scan samples with landmark defaults", () => {

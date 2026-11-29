@@ -10,6 +10,7 @@ import FaceCalibrationModal from "./components/FaceCalibrationModal";
 import {
   classifyOpticalCognitiveState,
   getStressIndexFromState,
+  computeReconnectDelayMs,
 } from "./utils/vitalsHelpers";
 import {
   Play,
@@ -96,145 +97,207 @@ export default function App() {
     [],
   );
 
-  // Fetch initial isolated session telemetry state on mount
-  useEffect(() => {
-    fetch("/api/consent", { headers: apiHeaders() })
-      .then((res) => res.json())
-      .then((data) => {
-        setIsConsentGranted(!!data.consent_granted);
-        if (data.sdkMode || data.mode) {
-          setSdkMode(data.sdkMode || data.mode);
-        }
-      })
-      .catch((e) => console.error("Consent fetch error:", e));
-
-    fetch("/api/vitals/current", { headers: apiHeaders() })
-      .then((res) => res.json())
-      .then((data) => {
-        if (data.isActive || data.session_active) {
-          setIsSessionActive(true);
-        }
-        if (data.sdkMode) {
-          setSdkMode(data.sdkMode);
-        }
-      })
-      .catch((e) => console.error("Initial vitals error:", e));
-  }, [apiHeaders]);
-
-  // Persistent per-session WebSocket connection (never torn down mid-session on alignment/start flips)
+  // Fetch initial isolated session telemetry state on mount (retries cleanly on Render 503 cold-start)
   useEffect(() => {
     let isCancelled = false;
-    const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
-    const wsUrl = `${protocol}//${window.location.host}/ws/vitals?sessionId=${encodeURIComponent(sessionIdRef.current)}`;
-    const socket = new WebSocket(wsUrl);
-    wsRef.current = socket;
+    const timers = new Set();
 
-    socket.onopen = () => {
-      if (!isCancelled) setIsConnected(true);
-    };
-
-    socket.onclose = () => {
-      if (!isCancelled) setIsConnected(false);
-    };
-
-    socket.onmessage = (event) => {
+    const fetchWithRetry = async (url, onSuccess, attempt = 0) => {
       if (isCancelled) return;
       try {
-        const msg = JSON.parse(event.data);
-        if (msg.type === "vitals" && msg.data) {
-          const d = msg.data;
-          const v = d.vitals || {};
-
-          if (v.sdkMode) {
-            setSdkMode(v.sdkMode);
-          }
-          if (v.validationHint) {
-            setValidationHint(v.validationHint);
-          }
-
-          if (d.waveformCleared) {
-            setPpgHistory([]);
-            setRespHistory([]);
-            setVitals((prev) => ({
-              ...prev,
-              pulse_bpm: 0,
-              pulse_confidence: 0,
-              respiration_rpm: 0,
-            }));
-            return;
-          }
-
-          const isOpticalActive =
-            Date.now() - lastOpticalTimeRef.current < 2000;
-
-          if (
-            isSessionActiveRef.current &&
-            v.sdkMode === "native_smartspectra_v3.4" &&
-            (v.pulseConfidence > 0 || v.respirationConfidence > 0)
-          ) {
-            if (typeof d.ppgWave === "number") {
-              setPpgHistory((prev) => [...prev.slice(-119), d.ppgWave]);
-            }
-            if (typeof d.respWave === "number") {
-              setRespHistory((prev) => [...prev.slice(-119), d.respWave]);
-            }
-            setVitals((prev) => {
-              const nextBlinkRate = v.blinkRatePerMin ?? prev.blink_rate_cpm;
-              return {
-                ...prev,
-                pulse_bpm: v.pulseBpm || prev.pulse_bpm,
-                pulse_confidence: v.pulseConfidence ?? prev.pulse_confidence,
-                hrv_rmssd_ms: v.hrvRmssdMs ?? prev.hrv_rmssd_ms,
-                respiration_rpm: v.respirationRpm || prev.respiration_rpm,
-                blink_rate_cpm: nextBlinkRate,
-                blinks_total: v.blinksTotal ?? prev.blinks_total,
-                eye_strain_risk: nextBlinkRate > 0 && nextBlinkRate < 12,
-                is_talking: Boolean(v.isTalking),
-                cognitive_state: v.cognitiveState || prev.cognitive_state,
-              };
-            });
-          } else if (
-            isSessionActiveRef.current &&
-            isHumanDetectedRef.current &&
-            isOpticalActive
-          ) {
-            setVitals((prev) => ({
-              ...prev,
-              hrv_rmssd_ms: v.hrvRmssdMs ?? d.hrv_rmssd_ms ?? prev.hrv_rmssd_ms,
-            }));
-          }
-        } else if (msg.type === "session_state") {
-          setIsSessionActive(!!msg.is_running);
-          if (msg.sdk_mode) {
-            setSdkMode(msg.sdk_mode);
-          }
-        } else if (msg.type === "validation_status") {
-          if (msg.data?.hint) {
-            setValidationHint(msg.data.hint);
-          }
-          if (msg.data?.waveformCleared) {
-            setPpgHistory([]);
-            setRespHistory([]);
-            setVitals((prev) => ({
-              ...prev,
-              pulse_bpm: 0,
-              pulse_confidence: 0,
-              respiration_rpm: 0,
-            }));
-          }
+        const res = await fetch(url, { headers: apiHeaders() });
+        if (!res.ok) {
+          throw new Error(`HTTP ${res.status}`);
+        }
+        const data = await res.json();
+        if (!isCancelled) {
+          onSuccess(data);
         }
       } catch (e) {
-        console.error("WS parse error:", e);
+        if (isCancelled) return;
+        if (attempt < 4) {
+          const timer = setTimeout(() => {
+            timers.delete(timer);
+            fetchWithRetry(url, onSuccess, attempt + 1);
+          }, computeReconnectDelayMs(attempt, 1500, 10000));
+          timers.add(timer);
+        } else {
+          console.error(`Initial fetch failed (${url}):`, e);
+        }
       }
     };
 
+    fetchWithRetry("/api/consent", (data) => {
+      setIsConsentGranted(!!data.consent_granted);
+      if (data.sdkMode || data.mode) {
+        setSdkMode(data.sdkMode || data.mode);
+      }
+    });
+
+    fetchWithRetry("/api/vitals/current", (data) => {
+      if (data.isActive || data.session_active) {
+        setIsSessionActive(true);
+      }
+      if (data.sdkMode) {
+        setSdkMode(data.sdkMode);
+      }
+    });
+
     return () => {
       isCancelled = true;
+      timers.forEach((t) => clearTimeout(t));
+      timers.clear();
+    };
+  }, [apiHeaders]);
+
+  // Persistent per-session WebSocket connection with exponential-backoff auto-reconnect
+  useEffect(() => {
+    let isCancelled = false;
+    let activeSocket = null;
+    let reconnectTimer = null;
+    let retryAttempt = 0;
+
+    const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
+    const wsUrl = `${protocol}//${window.location.host}/ws/vitals?sessionId=${encodeURIComponent(sessionIdRef.current)}`;
+
+    const connect = () => {
+      if (isCancelled) return;
+      const socket = new WebSocket(wsUrl);
+      activeSocket = socket;
+      wsRef.current = socket;
+
+      socket.onopen = () => {
+        if (isCancelled) {
+          socket.close();
+          return;
+        }
+        retryAttempt = 0;
+        setIsConnected(true);
+      };
+
+      socket.onerror = () => {
+        // Handled by onclose backoff reconnect
+      };
+
+      socket.onclose = () => {
+        if (wsRef.current === socket) {
+          wsRef.current = null;
+        }
+        if (isCancelled) return;
+        setIsConnected(false);
+        const delayMs = computeReconnectDelayMs(retryAttempt++);
+        reconnectTimer = setTimeout(connect, delayMs);
+      };
+
+      socket.onmessage = (event) => {
+        if (isCancelled) return;
+        try {
+          const msg = JSON.parse(event.data);
+          if (msg.type === "vitals" && msg.data) {
+            const d = msg.data;
+            const v = d.vitals || {};
+
+            if (v.sdkMode) {
+              setSdkMode(v.sdkMode);
+            }
+            if (v.validationHint) {
+              setValidationHint(v.validationHint);
+            }
+
+            if (d.waveformCleared) {
+              setPpgHistory([]);
+              setRespHistory([]);
+              setVitals((prev) => ({
+                ...prev,
+                pulse_bpm: 0,
+                pulse_confidence: 0,
+                respiration_rpm: 0,
+              }));
+              return;
+            }
+
+            const isOpticalActive =
+              Date.now() - lastOpticalTimeRef.current < 2000;
+
+            if (
+              isSessionActiveRef.current &&
+              v.sdkMode === "native_smartspectra_v3.4" &&
+              (v.pulseConfidence > 0 || v.respirationConfidence > 0)
+            ) {
+              if (typeof d.ppgWave === "number") {
+                setPpgHistory((prev) => [...prev.slice(-119), d.ppgWave]);
+              }
+              if (typeof d.respWave === "number") {
+                setRespHistory((prev) => [...prev.slice(-119), d.respWave]);
+              }
+              setVitals((prev) => {
+                const nextBlinkRate = v.blinkRatePerMin ?? prev.blink_rate_cpm;
+                return {
+                  ...prev,
+                  pulse_bpm: v.pulseBpm || prev.pulse_bpm,
+                  pulse_confidence: v.pulseConfidence ?? prev.pulse_confidence,
+                  hrv_rmssd_ms: v.hrvRmssdMs ?? prev.hrv_rmssd_ms,
+                  respiration_rpm: v.respirationRpm || prev.respiration_rpm,
+                  blink_rate_cpm: nextBlinkRate,
+                  blinks_total: v.blinksTotal ?? prev.blinks_total,
+                  eye_strain_risk: nextBlinkRate > 0 && nextBlinkRate < 12,
+                  is_talking: Boolean(v.isTalking),
+                  cognitive_state: v.cognitiveState || prev.cognitive_state,
+                };
+              });
+            } else if (
+              isSessionActiveRef.current &&
+              isHumanDetectedRef.current &&
+              isOpticalActive
+            ) {
+              setVitals((prev) => ({
+                ...prev,
+                hrv_rmssd_ms: v.hrvRmssdMs ?? d.hrv_rmssd_ms ?? prev.hrv_rmssd_ms,
+              }));
+            }
+          } else if (msg.type === "session_state") {
+            setIsSessionActive(!!msg.is_running);
+            if (typeof msg.consent_granted === "boolean") {
+              setIsConsentGranted(msg.consent_granted);
+            }
+            if (msg.sdk_mode) {
+              setSdkMode(msg.sdk_mode);
+            }
+          } else if (msg.type === "validation_status") {
+            if (msg.data?.hint) {
+              setValidationHint(msg.data.hint);
+            }
+            if (msg.data?.waveformCleared) {
+              setPpgHistory([]);
+              setRespHistory([]);
+              setVitals((prev) => ({
+                ...prev,
+                pulse_bpm: 0,
+                pulse_confidence: 0,
+                respiration_rpm: 0,
+              }));
+            }
+          }
+        } catch (e) {
+          console.error("WS parse error:", e);
+        }
+      };
+    };
+
+    connect();
+
+    return () => {
+      isCancelled = true;
+      if (reconnectTimer) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
       if (
-        socket.readyState === WebSocket.OPEN ||
-        socket.readyState === WebSocket.CONNECTING
+        activeSocket &&
+        (activeSocket.readyState === WebSocket.OPEN ||
+          activeSocket.readyState === WebSocket.CONNECTING)
       ) {
-        socket.close();
+        activeSocket.close();
       }
     };
   }, []);
