@@ -1,7 +1,7 @@
 ---
 title: "MindCalm Workspace: Contactless Biofeedback & Screen-Apnea Recovery with Presage SmartSpectra SDK"
 published: true
-description: "Contactless developer ergonomics workspace powered by Presage SmartSpectra v3.4 SDK, featuring 30Hz optical PPG waveforms, screen-apnea detection, and vagal nerve box-breathing."
+description: "Contactless developer ergonomics workspace powered by Presage SmartSpectra v3.4 SDK, featuring 30Hz optical PPG waveforms, ephemeral acoustic sensor fusion, and screen-apnea cues."
 tags: devchallenge, presagechallenge, webdev
 cover_image: https://raw.githubusercontent.com/diusazzad/mindcalm-workspace/master/docs/media/00_hero_cover.png
 canonical_url: https://dev.to/diusazzad/mindcalm-workspace-contactless-biofeedback-screen-apnea-recovery-with-presage-smartspectra-sdk-64j
@@ -30,24 +30,24 @@ Why not use a smartwatch or a 25-minute Pomodoro timer?
 
 **How MindCalm Responds in This Scenario:**
 
-- **Step 1 — Explicit Opt-In & 5-Second Framing:** Before a single frame is touched, you grant explicit camera consent and align your head, eye line (`46%`), nasal apex (`64%`), and sloped shoulders inside the framing guide.
-- **Step 2 — 15–30s Signal Warm-Up & Confidence Gating:** Early frames display `Warming up` until pulse (`confidence >= 40`) and breathing (`confidence >= 45`) stabilize—preventing false alerts during setup.
-- **Step 3 — Context-Aware Ergonomic Cues:** When blink rate stays below `12/min`, a non-intrusive `Low Blink Rate (20-20-20 Break Cue)` banner surfaces. If you start speaking on a huddle, `Vocal Motion (Breathing Gated)` prevents talking from triggering false shallow-breathing alerts.
-- **Step 4 — Gentle Autonomic Recovery (Zero Flow Break):** Instead of blocking your IDE, the **Box-Breathing Pacer** and **Web Audio ambient soundscape** smoothly deepen their audio warmth and guide your inhale/exhale back to a steady `4-4-4-4` or `5-5` rhythm in the corner of your workspace.
+- **Step 1 — Explicit Opt-In & 5-Second Framing:** Before a single frame or audio sample is touched, you grant explicit camera + ephemeral microphone consent and align your head, eye line (`46%`), nasal apex (`64%`), and sloped shoulders inside the framing guide.
+- **Step 2 — Warm-Up Bridge & Confidence Gating:** Early frames bridge optical/acoustic signals cleanly (`optical_bridge`) until native Presage pulse (`confidence >= 40`) and breathing (`confidence >= 45`) stabilize—preventing dead zero stalls or false alerts during setup.
+- **Step 3 — Context-Aware Multimodal Cues:** When blink rate stays below `12/min`, a non-intrusive `Low Blink Rate (20-20-20 Break Cue)` banner surfaces. If you start speaking on a huddle, combining `face.talking` with in-RAM `300–3400 Hz` acoustic vocal gating switches the banner to `Vocal Motion (Breathing Gated)` so talking never triggers false shallow-breathing alerts.
+- **Step 4 — Gentle Autonomic Recovery (Zero Flow Break):** Instead of blocking your IDE, the **Clinical Dual-Waveform Oscilloscope** highlights respiratory/PPG trends alongside **120–850 Hz breath acoustic fusion**, while the **Web Audio ambient soundscape** smoothly adjusts tonal warmth in the background.
 
 ---
 
 ## What I Built
 
-**MindCalm Workspace** is an open-source, privacy-first ergonomic biofeedback and breathing companion built with the **Presage SmartSpectra v3.4 SDK** (`@smartspectra/node-sdk`).
+**MindCalm Workspace** is an open-source, privacy-first ergonomic biofeedback companion built with the **Presage SmartSpectra v3.4 SDK** (`@smartspectra/node-sdk`).
 
-Once explicit camera consent is granted and the 5-second head/shoulder framing check completes, MindCalm surfaces non-medical ergonomic cues using an ordinary laptop webcam and **zero wearable hardware**:
+Once explicit consent is granted and the 5-second head/shoulder framing check completes, MindCalm surfaces non-medical ergonomic cues using an ordinary laptop webcam and microphone with **zero wearable hardware**:
 
-- **Pulse Rate & HRV (RMSSD) Estimates:** Displays beats-per-minute and heart rate variability alongside confidence percentages (`Conf: %`) and warm-up gating.
-- **Thoracic Breathing Pace & Screen-Apnea Cues:** Tracks breathing rate (RPM) and gates breath alerts when vocal motion (`talking`) is detected.
+- **Pulse Rate & HRV (RMSSD) Estimates:** Displays beats-per-minute and heart rate variability alongside confidence percentages (`Conf: %`) and optical-to-native warm-up bridging.
+- **Multimodal Thoracic Breathing Pace & Screen-Apnea Cues:** Fuses camera respiration (RPM) with in-RAM `120–850 Hz` breath airflow cadence and gates breath alerts when `face.talking` or `300–3400 Hz` vocal formants are active.
 - **Blink Dynamics & 20-20-20 Break Cues:** Tracks rolling blinks-per-minute and highlights when blink frequency drops below 12 blinks/min.
-- **Interactive Breathing Pacer:** Supports **Box (4-4-4-4)**, **Coherent (5-5)**, and **Relax (4-7-8)** guided cycles synced with the user's pacing rate.
-- **Web Audio Ambient Soundscapes:** Synthesizes soft filtered brown noise and gentle tonal audio directly in the browser via the native Web Audio API.
+- **Clinical Dual-Waveform Oscilloscope:** HiDPI 120-sample PPG & Respiration oscilloscope with graticule grid, glowing sweep cursors, Peak-to-Peak telemetry, and a `CH3` Acoustic Envelope sync bar.
+- **Ephemeral In-RAM Microphone FFT & Web Audio Soundscapes:** Captures live 16-band spectrum (`dBFS` vs. noise floor) strictly in volatile memory for acoustic sensor fusion (zero `MediaRecorder`/disk writes) and synthesizes calming brown noise via the native Web Audio API.
 
 ---
 
@@ -60,10 +60,10 @@ Once explicit camera consent is granted and the 5-second head/shoulder framing c
 
 1. **Try the Live Render Demo (`DEMO / SIMULATED` or `BROWSER OPTICAL + SIM SYNC` mode):**
    - Because Render runs in a headless Linux cloud container without a server-side camera or private API key, the live Render deployment explicitly badges itself as **`DEMO / SIMULATED`** (or **`BROWSER OPTICAL + SIM SYNC`** when browser webcam framing is active).
-   - Click **Review Consent** -> **Grant Consent**, walk through the **5-second Head & Shoulder Framing Guide** (with anatomical eye-plane `46%`, nasal apex `64%`, and sloped shoulder contour), and test the 120-sample Dual-Waveform Canvas, Breathing Pacer, and Web Audio soundscapes.
+   - Click **Review Consent** -> **Grant Consent**, walk through the **5-second Head & Shoulder Framing Guide** (with anatomical eye-plane `46%`, nasal apex `64%`, and sloped shoulder contour), and test the Clinical Dual-Waveform Oscilloscope, Acoustic Capture & Sensor Fusion panel, and Web Audio soundscapes.
 2. **Run with Native `@smartspectra/node-sdk` Locally (`LIVE PRESAGE SDK v3.4` mode):**
    - Add your `SMARTSPECTRA_API_KEY` to `.env`, run `npm run dev` (root backend `:5000`) and `cd client && npm run dev` (Vite UI `:5173`).
-   - The header badge switches to **`LIVE PRESAGE SDK v3.4`**, streaming RGB camera frames over WebSocket into `useCustomInput()` + `sendFrame()` and decoding live protobuf metrics via `decodeMetrics()`.
+   - The header badge switches to **`LIVE PRESAGE SDK v3.4`**, streaming binary `320x240` RGB camera frames over WebSocket into `useCustomInput()` + `sendFrame()` and decoding live protobuf metrics via `decodeMetrics()`.
 
 ---
 
@@ -75,8 +75,8 @@ Once explicit camera consent is granted and the 5-second head/shoulder framing c
 
 - **Physiological SDK:** `@smartspectra/node-sdk` (`^3.4.0`, cross-platform Koffi FFI prebuilt binaries for `win32-x64`, `linux-x64`, `linux-arm64`, and `darwin-arm64`)
 - **Backend:** Node.js (v20+), Express, `ws` WebSocket (30Hz telemetry stream + isolated per-tab session registry with 15-min TTL cleanup)
-- **Frontend:** React 18, Vite, Tailwind CSS, Lucide Icons, HTML5 Canvas, Web Audio API
-- **Automated Tests:** **23/23 automated tests passing** via native `node:test` suites covering consent enforcement, API contracts, StrictMode WebSocket session stability, protobuf `Metrics` decoding, multi-user session isolation, framing geometry, and vital state helpers
+- **Frontend:** React 18, Vite, Tailwind CSS, Lucide Icons, HiDPI HTML5 Canvas, Web Audio `AnalyserNode` DSP
+- **Automated Tests:** **28/28 automated tests passing** via native `node:test` suites covering consent enforcement, API contracts, StrictMode WebSocket session stability, binary `MFRM` frame ingestion, protobuf `Metrics` decoding, transient validation gating, multi-user session isolation, framing geometry, optical IBI HRV & acoustic FFT engines, and multimodal sensor fusion helpers
 
 ---
 
@@ -138,9 +138,9 @@ this.sdkInstance.sendFrame(
 
 ### Real-World Edge Cases & Engineering Decisions
 
-1. **15–30s Warm-Up & Confidence Gating:** Raw rPPG and respiratory estimates fluctuate heavily in the first few seconds. Rather than presenting unstable numbers as "ready", `VitalsHUD` checks confidence thresholds (`>= 40` for pulse, `>= 45` for breathing) and displays **`Warming up`** until signal stability is reached.
+1. **Warm-Up Bridging & Confidence Gating:** Raw rPPG and respiratory estimates fluctuate heavily in the first few seconds. Rather than leaving cards stuck at `0` or showing unvalidated artifacts, MindCalm bridges local optical + acoustic telemetry (`optical_bridge`) until Presage native confidence crosses steady thresholds (`>= 40` for pulse, `>= 45` for breathing), then hands off seamlessly to `SmartSpectraSDK` metrics.
 2. **Honest Cloud Fallback vs. Local Native SDK:** A web server deployed on Render does not own a user's physical webcam or a shared tenant API quota. Rather than hiding simulation fallback behind live-sounding labels, the UI explicitly displays **`LIVE PRESAGE SDK v3.4`** when native C++ metrics are active and **`DEMO / SIMULATED MODE`** (or **`BROWSER OPTICAL + SIM SYNC`**) when running in fallback/browser mode.
-3. **Vocal Motion & Out-of-Frame Gating:** Speaking distorts facial landmarks and thoracic waveforms. When `face.talking` (or browser mouth-aperture motion) triggers, MindCalm flags `"Vocal Motion (Breathing Gated)"` and suppresses `apneaDetected` so talking is never misclassified as screen apnea. When the user moves out of frame or lighting fails `validationStatus`, capture clears active waveforms cleanly.
+3. **Multimodal Vocal Motion & Out-of-Frame Gating:** Speaking distorts facial landmarks and thoracic waveforms. Combining `face.talking` and browser mouth-aperture motion with ephemeral `300–3400 Hz` microphone vocal formants triggers `"Vocal Motion (Breathing Gated)"` and suppresses `apneaDetected` so talking is never misclassified as screen apnea. Transient framing/tuning codes update hints cleanly without wiping established PPG traces.
 4. **Per-Client Session Isolation & TTL Sweeping:** In web deployments, storing consent on a module-level singleton leaks state across users. MindCalm isolates every browser tab via an ephemeral `sessionStorage` ID (`x-session-id` / `?sessionId=`), guards the process-global native runtime cleanly, and sweeps expired inactive sessions with a 15-minute TTL.
 
 ---
@@ -150,14 +150,14 @@ this.sdkInstance.sendFrame(
 In strict compliance with the Presage SmartSpectra Challenge requirements:
 
 1. **Explicit Opt-In Before Capture:**
-   - Camera access (`getUserMedia`) and backend sensing sessions (`POST /api/session/start`) are blocked with `403 Forbidden` until the user explicitly clicks **Grant Consent** in the Consent Gate modal.
+   - Camera and microphone access (`getUserMedia`) and backend sensing sessions (`POST /api/session/start`) are blocked with `403 Forbidden` until the user explicitly clicks **Grant Consent** in the Consent Gate modal.
    - A 1-click revoke/mute control (`POST /api/consent { granted: false }`) acts as an immediate kill switch, stopping tracks, halting the SDK pipeline, and clearing in-memory buffers.
 2. **Data Handling Disclosure:**
-   - **Stored:** **No.** Zero video frames, images, facial landmarks, or vital logs are ever saved to disk or any database.
-   - **Shared:** **No.** No user video or biometric signals are shared with third parties.
-   - **Retained / Deletion:** **Volatile RAM only.** Up to 120 rolling waveform points stay in memory during an active session and are immediately discarded on pause, reset, consent revocation, or tab close.
+   - **Stored:** **No.** Zero video frames, audio recordings, images, facial landmarks, or vital logs are ever saved to disk or any database (`MediaRecorder` is never instantiated).
+   - **Shared:** **No.** No user video, audio, or biometric signals are shared with third parties.
+   - **Retained / Deletion:** **Volatile RAM only.** Up to 120 rolling waveform points and instantaneous FFT bins stay in memory during an active session and are immediately discarded on pause, reset, consent revocation, or tab close.
    - **SDK Telemetry:** **Opted Out.** `SmartSpectraSDK` is initialized with `enableTelemetry: false`.
-   - **External AI Services:** **None.** All signal processing and adaptive pacing run deterministically without sending data to external LLMs or third-party AI APIs.
+   - **External AI Services:** **None.** All signal processing and multimodal fusion run deterministically without sending data to external LLMs or third-party AI APIs.
 
 ---
 

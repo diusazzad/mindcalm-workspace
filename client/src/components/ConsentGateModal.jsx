@@ -1,13 +1,5 @@
 import React, { useState, useEffect } from "react";
-import {
-  ShieldCheck,
-  Video,
-  Lock,
-  AlertTriangle,
-  EyeOff,
-  Check,
-  X,
-} from "lucide-react";
+import { ShieldCheck, Lock, AlertTriangle, Check, X } from "lucide-react";
 
 export default function ConsentGateModal({
   isOpen,
@@ -44,7 +36,7 @@ export default function ConsentGateModal({
             </div>
             <div>
               <h3 className="font-bold text-base text-white">
-                Camera Privacy & Opt-In Consent Gate
+                Camera & Microphone Privacy Consent Gate
               </h3>
               <p className="text-xs text-slate-400">
                 Presage SmartSpectra Challenge Privacy Architecture
@@ -66,15 +58,15 @@ export default function ConsentGateModal({
             <Lock className="h-5 w-5 text-cyan-400 flex-shrink-0 mt-0.5" />
             <div className="text-xs leading-relaxed">
               <strong className="text-cyan-300 font-semibold block mb-0.5">
-                100% Ephemeral In-Memory Processing
+                100% Ephemeral In-Memory Processing (Video + Audio)
               </strong>
               MindCalm Workspace and the Presage SmartSpectra v3.4 SDK process
-              optical bio-signals strictly in volatile RAM.
+              optical bio-signals and Web Audio FFT magnitudes strictly in
+              volatile RAM.
               <span className="text-white font-medium">
                 {" "}
-                Zero raw video, frames, facial crops, or identifiable imagery
-                are ever recorded, saved to local disk, or transmitted over
-                external networks.
+                Zero raw video, facial crops, voice recordings, or identifiable
+                media are ever recorded, written to disk, or stored externally.
               </span>
             </div>
           </div>
@@ -86,7 +78,7 @@ export default function ConsentGateModal({
                 Strict Non-Medical Ergonomics Disclaimer
               </strong>
               This application provides non-clinical ergonomic feedback and
-              biofeedback pacing for workplace wellness. It is{" "}
+              biofeedback cues for workplace wellness. It is{" "}
               <span className="text-amber-200 underline font-semibold">
                 NOT a medical device
               </span>{" "}
@@ -98,28 +90,29 @@ export default function ConsentGateModal({
           {/* Core Guarantees List */}
           <div className="space-y-2 pt-1">
             <h4 className="text-xs font-semibold text-slate-400 uppercase tracking-wider">
-              User Rights & Telemetry Architecture:
+              User Rights & Multimodal Sensor Guarantees:
             </h4>
             <ul className="space-y-1.5 text-xs text-slate-300">
               <li className="flex items-center space-x-2">
                 <Check className="h-4 w-4 text-emerald-400 flex-shrink-0" />
                 <span>
-                  Explicit opt-in: Camera optical capture is strictly locked
-                  until you explicitly toggle consent.
+                  Explicit opt-in: Camera and microphone FFT sensing remain
+                  locked until you explicitly grant consent.
                 </span>
               </li>
               <li className="flex items-center space-x-2">
                 <Check className="h-4 w-4 text-emerald-400 flex-shrink-0" />
                 <span>
-                  One-click revocation: Revoking consent instantly terminates
-                  all optical sampling and destroys active session buffers.
+                  One-click revocation: Revoking consent instantly stops
+                  video/audio tracks and clears all in-memory telemetry buffers.
                 </span>
               </li>
               <li className="flex items-center space-x-2">
                 <Check className="h-4 w-4 text-emerald-400 flex-shrink-0" />
                 <span>
-                  Fallback Simulation Mode: Automatically available for
-                  evaluations without hardware camera access.
+                  Acoustic privacy: Microphone uses local Web Audio AnalyserNode
+                  FFT bins only (speech gating & breath airflow cadence) — never
+                  saved.
                 </span>
               </li>
             </ul>
@@ -136,7 +129,8 @@ export default function ConsentGateModal({
               />
               <span className="text-xs text-slate-200">
                 I understand the privacy policy, acknowledge the non-medical
-                disclaimer, and authorize camera bio-signal sampling.
+                disclaimer, and authorize ephemeral camera & microphone
+                bio-signal sampling.
               </span>
             </label>
           </div>
@@ -160,7 +154,7 @@ export default function ConsentGateModal({
           >
             {agreedToTerms
               ? "Confirm & Enable Biofeedback"
-              : "Revoke & Disconnect Camera"}
+              : "Revoke & Disconnect Sensors"}
           </button>
         </div>
       </div>

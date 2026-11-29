@@ -22,6 +22,9 @@ export const MAX_SESSIONS = 200;
 // Native SmartSpectra C++ runtime state is process-global; track active owner
 let activeNativeOwner = null;
 
+// Recoverable transient validation codes (chest/tuning/fps/motion) should warn without wiping locked PPG
+const TRANSIENT_VALIDATION_CODES = new Set([7, 10, 11, 12]);
+
 export class SmartSpectraService extends EventEmitter {
   constructor(apiKey = process.env.SMARTSPECTRA_API_KEY, options = {}) {
     super();
@@ -38,6 +41,8 @@ export class SmartSpectraService extends EventEmitter {
     this._lastBlinkDetected = false;
     this._blinkTimestampsMs = [];
     this._sessionStartMs = 0;
+    this._lastPpgWave = 0;
+    this._lastRespWave = 0;
     this._stopPromise = null;
     this._destroyPromise = null;
     this._destroyed = false;
@@ -204,6 +209,16 @@ export class SmartSpectraService extends EventEmitter {
     if (this.isActive) return;
     this.isActive = true;
     this._sessionStartMs = Date.now();
+    this._lastPpgWave = 0;
+    this._lastRespWave = 0;
+
+    if (
+      activeNativeOwner &&
+      activeNativeOwner !== this &&
+      (!activeNativeOwner.isActive || activeNativeOwner._destroyed)
+    ) {
+      activeNativeOwner = null;
+    }
 
     const nativeAvailableForSession =
       this.sdkLoaded &&
@@ -232,6 +247,15 @@ export class SmartSpectraService extends EventEmitter {
         activeNativeOwner = this;
         this.nativeStreamingActive = true;
         this.currentVitals.sdkMode = "native_smartspectra_v3.4";
+        this.currentVitals.hrvRmssdMs = 0;
+        this.currentVitals.hrvConfidence = 0;
+        this.currentVitals.hrvStable = false;
+        this.currentVitals.pulseBpm = 0;
+        this.currentVitals.pulseConfidence = 0;
+        this.currentVitals.pulseStable = false;
+        this.currentVitals.respirationRpm = 0;
+        this.currentVitals.respirationConfidence = 0;
+        this.currentVitals.respirationStable = false;
         this.currentVitals.validationStatus = "WARMING_UP";
         this.currentVitals.validationHint =
           "Warming up SmartSpectra pipeline (15–30s for stable pulse & breathing)";
@@ -281,9 +305,14 @@ export class SmartSpectraService extends EventEmitter {
       return false;
     }
 
+    const epochNowUs = Date.now() * 1000;
+    const candidateTs =
+      typeof timestampUs === "number" && timestampUs >= 1_000_000_000_000_000
+        ? Math.round(timestampUs)
+        : epochNowUs;
     const monotonicTs =
-      timestampUs > this._lastFrameTsUs
-        ? timestampUs
+      candidateTs > this._lastFrameTsUs
+        ? candidateTs
         : this._lastFrameTsUs + 1000;
     this._lastFrameTsUs = monotonicTs;
 
@@ -354,6 +383,10 @@ export class SmartSpectraService extends EventEmitter {
         await this._stopPromise;
       }
 
+      if (activeNativeOwner === this) {
+        activeNativeOwner = null;
+      }
+
       if (this.sdkInstance) {
         const instance = this.sdkInstance;
         this.sdkInstance = null;
@@ -380,6 +413,8 @@ export class SmartSpectraService extends EventEmitter {
     this._blinkTimestampsMs = [];
     this._lastBlinkDetected = false;
     this._sessionStartMs = 0;
+    this._lastPpgWave = 0;
+    this._lastRespWave = 0;
     this.currentVitals.blinksTotal = 0;
     this.currentVitals.blinkRatePerMin = 0;
     this.currentVitals.pulseBpm = 72;
@@ -414,12 +449,10 @@ export class SmartSpectraService extends EventEmitter {
   _classifyCognitiveState() {
     const effectiveApnea =
       this.currentVitals.apneaDetected && !this.currentVitals.isTalking;
+    const hrvLow =
+      this.currentVitals.hrvRmssdMs > 0 && this.currentVitals.hrvRmssdMs < 36.0;
 
-    if (
-      this.currentVitals.pulseBpm > 85 ||
-      this.currentVitals.hrvRmssdMs < 36.0 ||
-      effectiveApnea
-    ) {
+    if (this.currentVitals.pulseBpm > 85 || hrvLow || effectiveApnea) {
       this.currentVitals.cognitiveState = CognitiveState.COGNITIVE_STRAIN;
       this.currentVitals.strainIndex = Math.min(
         1.0,
@@ -509,6 +542,8 @@ export class SmartSpectraService extends EventEmitter {
       sampleIndex: this.sampleIndex,
       ppgWave: Math.round(ppgWave * 1000) / 1000,
       respWave: Math.round(respWave * 1000) / 1000,
+      hasPpgWave: true,
+      hasRespWave: true,
       vitals: this.getCurrentVitals(),
     };
 
@@ -528,16 +563,40 @@ export class SmartSpectraService extends EventEmitter {
     if (this._destroyed) return;
     this.touch();
     const isValid = code === 0;
+    const isTransientNotice = !isValid && TRANSIENT_VALIDATION_CODES.has(code);
     const label = isValid ? "OK" : `VALIDATION_${code}`;
     this.currentVitals.validationStatus = label;
     this.currentVitals.validationHint = hint || label;
 
+    if (!isValid && isTransientNotice) {
+      // Transient warnings (e.g., kChestNotVisible, kCameraTuning, kFrameRateTooLow, kExcessiveMotion):
+      // surface hint to user without wiping an already locked PPG pulse stream.
+      if (code === 7) {
+        this.currentVitals.respirationConfidence = 0;
+        this.currentVitals.respirationStable = false;
+        this.currentVitals.apneaDetected = false;
+      }
+      this.emit("validation", {
+        code,
+        valid: false,
+        waveformCleared: false,
+        timestampUs,
+        hint: this.currentVitals.validationHint,
+      });
+      return;
+    }
+
     if (!isValid) {
       this.waveformBuffer = [];
+      this._lastPpgWave = 0;
+      this._lastRespWave = 0;
+      this.currentVitals.pulseBpm = 0;
       this.currentVitals.pulseConfidence = 0;
       this.currentVitals.pulseStable = false;
+      this.currentVitals.respirationRpm = 0;
       this.currentVitals.respirationConfidence = 0;
       this.currentVitals.respirationStable = false;
+      this.currentVitals.hrvRmssdMs = 0;
       this.currentVitals.hrvConfidence = 0;
       this.currentVitals.hrvStable = false;
       this.currentVitals.apneaDetected = false;
@@ -593,8 +652,10 @@ export class SmartSpectraService extends EventEmitter {
       }
 
       this.sampleIndex++;
-      let ppgWave = 0;
-      let respWave = 0;
+      let ppgWave = this._lastPpgWave;
+      let respWave = this._lastRespWave;
+      let hasPpgWave = false;
+      let hasRespWave = false;
       const nowMs = Date.now();
 
       // 1. Facial Dynamics FIRST so vocal motion (`isTalking`) can gate breathing/apnea
@@ -633,7 +694,7 @@ export class SmartSpectraService extends EventEmitter {
         );
       }
 
-      // 2. Cardio (Pulse Rate, Confidence Gate >= 40, Arterial Pressure Trace, HRV RMSSD)
+      // 2. Cardio (Pulse Rate, Confidence Gate >= 40 stable / >= 10 warm-up, Arterial Pressure Trace, HRV RMSSD)
       const cardio = metrics.cardio;
       if (cardio) {
         if (Array.isArray(cardio.pulseRate) && cardio.pulseRate.length > 0) {
@@ -646,7 +707,7 @@ export class SmartSpectraService extends EventEmitter {
           if (
             typeof latestPulse.value === "number" &&
             latestPulse.value > 30 &&
-            (this.currentVitals.pulseStable || conf >= 25)
+            (this.currentVitals.pulseStable || conf >= 10)
           ) {
             this.currentVitals.pulseBpm =
               Math.round(latestPulse.value * 10) / 10;
@@ -662,7 +723,12 @@ export class SmartSpectraService extends EventEmitter {
               cardio.arterialPressureTrace.length - 1
             ];
           if (typeof latestTrace.value === "number") {
-            ppgWave = Math.max(-1, Math.min(1, Math.tanh(latestTrace.value)));
+            ppgWave = Math.max(
+              -0.92,
+              Math.min(0.92, Math.tanh(latestTrace.value * 0.7) * 0.92),
+            );
+            this._lastPpgWave = ppgWave;
+            hasPpgWave = true;
           }
         }
 
@@ -680,7 +746,7 @@ export class SmartSpectraService extends EventEmitter {
         }
       }
 
-      // 3. Breathing (Rate, Confidence Gate >= 45, Upper Thoracic Trace, Talking-Gated Apnea)
+      // 3. Breathing (Rate, Confidence Gate >= 45 stable / >= 10 warm-up, Upper Thoracic Trace, Talking-Gated Apnea)
       const breathing = metrics.breathing;
       if (breathing) {
         if (Array.isArray(breathing.rate) && breathing.rate.length > 0) {
@@ -694,7 +760,7 @@ export class SmartSpectraService extends EventEmitter {
             !this.currentVitals.isTalking &&
             typeof latestResp.value === "number" &&
             latestResp.value > 4 &&
-            (this.currentVitals.respirationStable || rConf >= 25)
+            (this.currentVitals.respirationStable || rConf >= 10)
           ) {
             this.currentVitals.respirationRpm =
               Math.round(latestResp.value * 10) / 10;
@@ -708,7 +774,12 @@ export class SmartSpectraService extends EventEmitter {
           const latestUpper =
             breathing.upperTrace[breathing.upperTrace.length - 1];
           if (typeof latestUpper.value === "number") {
-            respWave = Math.max(-1, Math.min(1, Math.tanh(latestUpper.value)));
+            respWave = Math.max(
+              -0.92,
+              Math.min(0.92, Math.tanh(latestUpper.value * 0.7) * 0.92),
+            );
+            this._lastRespWave = respWave;
+            hasRespWave = true;
           }
         }
 
@@ -720,6 +791,15 @@ export class SmartSpectraService extends EventEmitter {
         }
       }
 
+      if (
+        this.currentVitals.validationStatus === "WARMING_UP" &&
+        (hasPpgWave || hasRespWave || this.currentVitals.pulseBpm > 0)
+      ) {
+        this.currentVitals.validationStatus = "OK";
+        this.currentVitals.validationHint =
+          "Presage SmartSpectra telemetry streaming";
+      }
+
       this._classifyCognitiveState();
       this.currentVitals.lastUpdated = new Date().toISOString();
 
@@ -729,6 +809,8 @@ export class SmartSpectraService extends EventEmitter {
         sampleIndex: this.sampleIndex,
         ppgWave: Math.round(ppgWave * 1000) / 1000,
         respWave: Math.round(respWave * 1000) / 1000,
+        hasPpgWave,
+        hasRespWave,
         vitals: this.getCurrentVitals(),
       };
 

@@ -2,7 +2,7 @@ import { test, describe, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { app, server } from "../index.js";
 import WebSocket from "ws";
-import { smartSpectraService, removeSessionService } from "../services/smartspectra.js";
+import { smartSpectraService, getSessionService, removeSessionService } from "../services/smartspectra.js";
 
 describe("API Route Integration Tests", () => {
   let baseUrl;
@@ -107,6 +107,33 @@ describe("API Route Integration Tests", () => {
 
     ws2.close();
     await new Promise((resolve) => setTimeout(resolve, 50));
+    removeSessionService(sid);
+  });
+
+  test("WebSocket parses binary MFRM frames cleanly and updates session activity", async () => {
+    const sid = "mfrm_test_" + Date.now();
+    const wsUrl = baseUrl.replace(/^http/, "ws") + `/ws/vitals?sessionId=${sid}`;
+    const ws = new WebSocket(wsUrl);
+    await new Promise((resolve) => ws.once("message", resolve));
+
+    const svc = getSessionService(sid);
+    const beforeTouch = svc.lastActivityMs;
+    await new Promise((resolve) => setTimeout(resolve, 15));
+
+    const w = 4;
+    const h = 4;
+    const packet = Buffer.alloc(16 + w * h * 3, 128);
+    packet.write("MFRM", 0, "ascii");
+    packet.writeUInt16LE(w, 4);
+    packet.writeUInt16LE(h, 6);
+    packet.writeDoubleLE(Date.now() * 1000, 8);
+
+    ws.send(packet);
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    assert.ok(svc.lastActivityMs > beforeTouch, "Binary MFRM frame should reach sessionService.pushFrame");
+
+    ws.close();
+    await new Promise((resolve) => setTimeout(resolve, 40));
     removeSessionService(sid);
   });
 });

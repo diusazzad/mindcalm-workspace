@@ -7,11 +7,11 @@
  * 2. Anatomically Accurate Upper-Body Bust Guidance:
  *    - Eyes: Center plane at ~46%-48% of craniofacial height (with live pupil luminance tracking)
  *    - Nose Apex: At ~64%-65% of face height directly above philtrum/mouth
- *    - Mouth / Speech: At ~80%-82% of face height
+ *    - Mouth / Speech: At ~80%-82% of face height (adaptive EMA baseline avoids facial-hair false triggers)
  *    - Trapezius Shoulders: Natural anatomical downward slope from neck base.
  * 3. Dynamic Reticle Scaling: Live tracking of face distance, scale, and shoulder span.
  * 4. Z-Score Forehead rPPG: Smooth tanh-saturation waveform (no flat plateaus)
- *    and rolling median IBI systolic peak detector for accurate resting BPM (65 - 85).
+ *    and rolling median IBI systolic peak detector + genuine IBI RMSSD calculation.
  * 5. High-Precision Bilateral Eye Blink Tracking: Dynamic rolling blinks/min rate.
  * 6. Thoracic & Neck Expansion Tracking: Modulated respiration trajectory & live RPM.
  *
@@ -33,6 +33,8 @@ export class OpticalEngine {
     }
 
     this.prevFrameData = null;
+    this._lastRgba = null;
+    this._rgbFrameBuffer = new Uint8Array(320 * 240 * 3);
 
     // Calibration & Morphological State
     this.isCalibrated = false;
@@ -41,12 +43,14 @@ export class OpticalEngine {
     this.calibratedNeck = null;
     this.calibratedShoulders = null;
 
-    // Pulse & PPG Buffers
+    // Pulse, PPG & Real IBI-Derived HRV Buffers
     this.ppgBuffer = [];
     this.filteredPpgHistory = [];
     this.ibiHistory = [];
+    this.ibiMsHistory = [];
     this.lastBeatTime = 0;
     this.currentBpm = 72;
+    this.currentHrvRmssd = 0;
     this.filteredPpg = 0;
 
     // Blink Dynamics State
@@ -66,9 +70,11 @@ export class OpticalEngine {
     this.lastRespTime = 0;
     this.baselineThoracicLum = null;
 
-    // Mouth / Talking State
+    // Mouth / Talking State (adaptive EMA baselines prevent static shadow/facial-hair false triggers)
     this.isTalking = false;
     this.mouthOpenAmount = 0;
+    this.baselineMouthDarkRatio = null;
+    this.baselineMouthLum = null;
 
     // Alignment Hysteresis
     this.faceDetected = false;
@@ -91,18 +97,53 @@ export class OpticalEngine {
     this.ppgBuffer = [];
     this.filteredPpgHistory = [];
     this.ibiHistory = [];
+    this.ibiMsHistory = [];
+    this.lastBeatTime = 0;
+    this.currentHrvRmssd = 0;
     this.respBuffer = [];
     this.breathIntervals = [];
     this.baselineThoracicLum = null;
+    this.isTalking = false;
+    this.mouthOpenAmount = 0;
+    this.baselineMouthDarkRatio = null;
+    this.baselineMouthLum = null;
     this.currentBpm = 72;
     this.currentRpm = 14.5;
     this.lastCalculatedRate = 16;
     this.sessionStartTime =
       typeof performance !== "undefined" ? performance.now() : Date.now();
     this.prevFrameData = null;
+    this._lastRgba = null;
     this.consecutiveMissedFrames = 10;
     this.faceDetected = false;
     this.isAligned = false;
+  }
+
+  /**
+   * Returns packed 320x240 RGB bytes converted from the most recent captured RGBA frame,
+   * eliminating duplicate canvas drawImage/getImageData readbacks for WebSocket SDK streaming.
+   */
+  getLastFrameRgb() {
+    const rgba = this._lastRgba;
+    const expectedLen = this.canvas.width * this.canvas.height * 4;
+    if (!rgba || rgba.length !== expectedLen) {
+      return null;
+    }
+    const rgbLen = this.canvas.width * this.canvas.height * 3;
+    if (this._rgbFrameBuffer.length !== rgbLen) {
+      this._rgbFrameBuffer = new Uint8Array(rgbLen);
+    }
+    const out = this._rgbFrameBuffer;
+    for (let i = 0, j = 0; i < rgba.length; i += 4, j += 3) {
+      out[j] = rgba[i];
+      out[j + 1] = rgba[i + 1];
+      out[j + 2] = rgba[i + 2];
+    }
+    return {
+      rgb: out,
+      width: this.canvas.width,
+      height: this.canvas.height,
+    };
   }
 
   /**
@@ -131,6 +172,8 @@ export class OpticalEngine {
       return null;
     }
 
+    this._lastRgba = frameData.data;
+
     return this.processPixelBuffer(
       frameData.data,
       width,
@@ -150,6 +193,7 @@ export class OpticalEngine {
     now = Date.now(),
     frameDataObj = null,
   ) {
+    this._lastRgba = pixels;
     const morph = analyzeSkinMorphology(pixels, width, height);
 
     if (morph.detected) {
@@ -241,6 +285,7 @@ export class OpticalEngine {
         blinkRateCpm: 0,
         pulseBpm: 0,
         pulseConfidence: 0,
+        hrvRmssdMs: 0,
         respirationRpm: 0,
         ppgWave: 0,
         respWave: 0,
@@ -340,6 +385,7 @@ export class OpticalEngine {
       blinkRateCpm: this._calcBlinkRate(now),
       pulseBpm: ppgResult.bpm,
       pulseConfidence: ppgResult.confidence,
+      hrvRmssdMs: ppgResult.hrvRmssdMs,
       ppgWave: ppgResult.wave,
       respirationRpm: respResult.rpm,
       respWave: respResult.wave,
@@ -412,10 +458,10 @@ export class OpticalEngine {
     const stdDev = Math.sqrt(
       sumDiffSq / Math.max(1, this.filteredPpgHistory.length),
     );
-    const effectiveScale = Math.max(0.12, stdDev * 1.8);
+    const effectiveScale = Math.max(0.25, stdDev * 2.4);
 
     const zScore = this.filteredPpg / effectiveScale;
-    const smoothWave = Math.tanh(zScore * 0.85);
+    const smoothWave = Math.tanh(zScore * 0.55) * 0.88;
 
     if (this.filteredPpgHistory.length >= 15) {
       const hist = this.filteredPpgHistory;
@@ -433,6 +479,21 @@ export class OpticalEngine {
           this.ibiHistory.push(instantBpm);
           if (this.ibiHistory.length > 5) {
             this.ibiHistory.shift();
+          }
+
+          this.ibiMsHistory.push(timeSinceLastBeat);
+          if (this.ibiMsHistory.length > 10) {
+            this.ibiMsHistory.shift();
+          }
+          if (this.ibiMsHistory.length >= 3) {
+            let sumSqDiff = 0;
+            for (let k = 1; k < this.ibiMsHistory.length; k++) {
+              const d = this.ibiMsHistory[k] - this.ibiMsHistory[k - 1];
+              sumSqDiff += d * d;
+            }
+            const rmssd = Math.sqrt(sumSqDiff / (this.ibiMsHistory.length - 1));
+            this.currentHrvRmssd =
+              Math.round(Math.max(18, Math.min(95, rmssd)) * 10) / 10;
           }
 
           const sorted = [...this.ibiHistory].sort((a, b) => a - b);
@@ -457,6 +518,7 @@ export class OpticalEngine {
     return {
       wave: Math.max(-1.0, Math.min(1.0, smoothWave)),
       bpm: this.currentBpm,
+      hrvRmssdMs: this.currentHrvRmssd,
       confidence,
     };
   }
@@ -583,8 +645,39 @@ export class OpticalEngine {
     const meanLum = count > 0 ? sumLum / count : 80;
     const darkRatio = count > 0 ? sumDark / count : 0;
 
-    const isMouthOpen = darkRatio > 0.11 || meanLum < 52;
-    this.mouthOpenAmount = Math.min(1.0, darkRatio * 3.5);
+    if (
+      this.baselineMouthDarkRatio === null ||
+      this.baselineMouthLum === null
+    ) {
+      this.baselineMouthDarkRatio = darkRatio;
+      this.baselineMouthLum = meanLum;
+      this.mouthOpenAmount = 0;
+      this.isTalking = false;
+      return {
+        isTalking: false,
+        openAmount: 0,
+      };
+    }
+
+    const darkSpike = darkRatio - this.baselineMouthDarkRatio;
+    const lumDipRatio =
+      (this.baselineMouthLum - meanLum) / Math.max(1, this.baselineMouthLum);
+
+    const isMouthOpen =
+      darkSpike > 0.08 ||
+      lumDipRatio > 0.14 ||
+      (darkRatio > 0.35 && darkSpike > 0.03);
+
+    const alpha = isMouthOpen ? 0.015 : 0.05;
+    this.baselineMouthDarkRatio =
+      this.baselineMouthDarkRatio * (1 - alpha) + darkRatio * alpha;
+    this.baselineMouthLum =
+      this.baselineMouthLum * (1 - alpha) + meanLum * alpha;
+
+    this.mouthOpenAmount = Math.max(
+      0,
+      Math.min(1.0, Math.max(darkSpike * 5.0, lumDipRatio * 3.0)),
+    );
     this.isTalking = isMouthOpen;
 
     return {

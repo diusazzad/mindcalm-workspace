@@ -125,6 +125,7 @@ wss.on("connection", async (ws, req) => {
       is_running: sessionService.isActive,
       consent_granted: sessionService.hasConsent,
       sdk_mode: sessionService.currentVitals.sdkMode,
+      validation_hint: sessionService.currentVitals.validationHint,
     }),
   );
 
@@ -150,12 +151,53 @@ wss.on("connection", async (ws, req) => {
     }
   };
 
+  const sdkErrorHandler = (err) => {
+    if (ws.readyState === ws.OPEN) {
+      ws.send(
+        JSON.stringify({
+          type: "validation_status",
+          data: {
+            code: err?.code ?? -1,
+            valid: false,
+            waveformCleared: false,
+            hint: err?.message ? `SDK Notice: ${err.message}` : "SDK Notice",
+          },
+        }),
+      );
+    }
+  };
+
   sessionService.on("telemetry", telemetryHandler);
   sessionService.on("validation", validationHandler);
+  sessionService.on("sdk_error", sdkErrorHandler);
 
-  // Optional raw RGB frame ingestion for native SDK custom input mode
-  ws.on("message", (raw) => {
+  // Also detach sdkErrorHandler on cleanup
+  ws.once("close", () => {
+    sessionService?.off("sdk_error", sdkErrorHandler);
+  });
+
+  // Raw RGB frame ingestion (fast binary 'MFRM' frames + backwards-compatible JSON)
+  ws.on("message", (raw, isBinary) => {
     try {
+      if (
+        isBinary &&
+        Buffer.isBuffer(raw) &&
+        raw.length >= 16 &&
+        raw[0] === 0x4d &&
+        raw[1] === 0x46 &&
+        raw[2] === 0x52 &&
+        raw[3] === 0x4d
+      ) {
+        const width = raw.readUInt16LE(4);
+        const height = raw.readUInt16LE(6);
+        const tsUs = raw.readDoubleLE(8);
+        const expectedLen = width * height * 3;
+        if (width > 0 && height > 0 && raw.length === 16 + expectedLen) {
+          sessionService.pushFrame(raw.subarray(16), width, height, tsUs);
+        }
+        return;
+      }
+
       if (typeof raw === "string" || raw instanceof Buffer) {
         const msg = JSON.parse(raw.toString());
         if (
