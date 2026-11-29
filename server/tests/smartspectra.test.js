@@ -119,13 +119,28 @@ describe("SmartSpectraService Unit Tests", () => {
     assert.equal(emitted.vitals.blinksTotal, 1);
     assert.equal(emitted.vitals.blinkRatePerMin, 4);
     assert.equal(emitted.vitals.isTalking, false);
+    assert.equal(emitted.hasPpgWave, true);
+    assert.equal(emitted.hasRespWave, true);
+  });
+
+  test("should not flag cognitive strain solely because hrvRmssdMs is 0 during warm-up", () => {
+    service.currentVitals.pulseBpm = 70;
+    service.currentVitals.hrvRmssdMs = 0;
+    service.currentVitals.apneaDetected = false;
+    service._classifyCognitiveState();
+    assert.equal(
+      service.currentVitals.cognitiveState,
+      CognitiveState.CALM_FLOW,
+    );
   });
 
   test("should gate apneaDetected to false while user is talking", async () => {
     const { Metrics } = await import("@smartspectra/node-sdk/messages");
     const encoded = Metrics.encode({
       cardio: {
-        pulseRate: [{ value: 72, confidence: 80, stable: true, timestamp: 1000 }],
+        pulseRate: [
+          { value: 72, confidence: 80, stable: true, timestamp: 1000 },
+        ],
       },
       breathing: {
         rate: [{ value: 9.0, confidence: 70, stable: true, timestamp: 1000 }],
@@ -140,20 +155,35 @@ describe("SmartSpectraService Unit Tests", () => {
 
     assert.equal(service.currentVitals.isTalking, true);
     assert.equal(service.currentVitals.apneaDetected, false);
-    assert.equal(service.currentVitals.cognitiveState, CognitiveState.CALM_FLOW);
+    assert.equal(
+      service.currentVitals.cognitiveState,
+      CognitiveState.CALM_FLOW,
+    );
   });
 
-  test("should clear waveform buffer and reset confidence when validationStatus is non-zero", () => {
+  test("should clear waveform buffer on face loss while preserving PPG on transient chest/motion warnings", () => {
     service.setConsent(true);
     service.startSession();
     service.waveformBuffer = [
       { timestamp: 1, ppg: 0.4, resp: 0.2 },
       { timestamp: 2, ppg: 0.5, resp: 0.3 },
     ];
+    service.currentVitals.pulseBpm = 74;
     service.currentVitals.pulseConfidence = 85;
     service.currentVitals.pulseStable = true;
     service.currentVitals.apneaDetected = true;
 
+    // Transient warning (code 7 = kChestNotVisible) should keep locked PPG without clearing waveform
+    let transientEvt = null;
+    service.once("validation", (evt) => {
+      transientEvt = evt;
+    });
+    service._handleValidationStatus(7, 4000, "Chest not visible");
+    assert.equal(transientEvt?.waveformCleared, false);
+    assert.equal(service.waveformBuffer.length, 2);
+    assert.equal(service.currentVitals.pulseBpm, 74);
+
+    // Hard validation failure (code 2 = kMultipleFacesFound) must clear waveform & reset confidence
     let validationEvt = null;
     service.once("validation", (evt) => {
       validationEvt = evt;

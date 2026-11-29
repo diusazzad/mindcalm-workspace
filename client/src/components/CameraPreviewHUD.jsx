@@ -42,7 +42,6 @@ export default function CameraPreviewHUD({
   onOpticalTelemetry,
   onSendFrame = null,
 }) {
-  const frameCanvasRef = useRef(null);
   const lastWsFrameRef = useRef(0);
   const [isMutedVideo, setIsMutedVideo] = useState(false);
 
@@ -70,11 +69,13 @@ export default function CameraPreviewHUD({
     };
   }, []);
 
-  // Reset engine counters when session is stopped/reset
+  // Reset engine counters cleanly both when stopping and starting a session
   useEffect(() => {
-    if (!isSessionActive && engineRef.current) {
+    if (engineRef.current) {
       engineRef.current.reset();
-      setOpticalStats(INITIAL_OPTICAL_STATS);
+      if (!isSessionActive) {
+        setOpticalStats(INITIAL_OPTICAL_STATS);
+      }
     }
   }, [isSessionActive]);
 
@@ -99,8 +100,12 @@ export default function CameraPreviewHUD({
           if (telemetry) {
             if (telemetry.justBlinked) {
               setBlinkFlash(true);
-              if (blinkTimeoutRef.current) clearTimeout(blinkTimeoutRef.current);
-              blinkTimeoutRef.current = setTimeout(() => setBlinkFlash(false), 220);
+              if (blinkTimeoutRef.current)
+                clearTimeout(blinkTimeoutRef.current);
+              blinkTimeoutRef.current = setTimeout(
+                () => setBlinkFlash(false),
+                220,
+              );
             }
 
             const respPhase = getRespPhaseLabel({
@@ -132,40 +137,26 @@ export default function CameraPreviewHUD({
             }
           }
 
-          // Stream downscaled 160x120 RGB frame (~10Hz) when Native SDK custom-input mode is active
+          // Stream 320x240 raw RGB binary frames (~30Hz) reusing OpticalEngine buffer (zero extra canvas readback)
           if (
             onSendFrame &&
             videoRef.current.readyState >= 2 &&
-            timestamp - lastWsFrameRef.current >= 100
+            timestamp - lastWsFrameRef.current >= 33
           ) {
             lastWsFrameRef.current = timestamp;
             try {
-              if (!frameCanvasRef.current) {
-                frameCanvasRef.current = document.createElement("canvas");
-                frameCanvasRef.current.width = 160;
-                frameCanvasRef.current.height = 120;
+              const frameRgb = engineRef.current.getLastFrameRgb();
+              if (frameRgb) {
+                const epochUs = Math.round(
+                  (performance.timeOrigin + performance.now()) * 1000,
+                );
+                onSendFrame(
+                  frameRgb.rgb,
+                  frameRgb.width,
+                  frameRgb.height,
+                  epochUs,
+                );
               }
-              const fCtx = frameCanvasRef.current.getContext("2d", {
-                willReadFrequently: true,
-              });
-              fCtx.drawImage(videoRef.current, 0, 0, 160, 120);
-              const rgba = fCtx.getImageData(0, 0, 160, 120).data;
-              const rgb = new Uint8Array(160 * 120 * 3);
-              for (let i = 0, j = 0; i < rgba.length; i += 4, j += 3) {
-                rgb[j] = rgba[i];
-                rgb[j + 1] = rgba[i + 1];
-                rgb[j + 2] = rgba[i + 2];
-              }
-              let bin = "";
-              for (let i = 0; i < rgb.length; i++) {
-                bin += String.fromCharCode(rgb[i]);
-              }
-              onSendFrame(
-                btoa(bin),
-                160,
-                120,
-                Math.round(performance.now() * 1000),
-              );
             } catch {
               // Ignore frame serialization errors
             }
@@ -206,7 +197,7 @@ export default function CameraPreviewHUD({
   });
 
   return (
-    <div className="rounded-2xl border border-slate-800 bg-slate-900/90 p-4 shadow-xl flex flex-col justify-between">
+    <div className="rounded-2xl border border-slate-800 bg-slate-900/90 p-4 shadow-xl flex flex-col justify-between h-full">
       <div className="flex items-center justify-between pb-3 border-b border-slate-800 mb-3">
         <div className="flex items-center space-x-2">
           <Camera className="h-4 w-4 text-cyan-400" />
@@ -444,7 +435,7 @@ export default function CameraPreviewHUD({
 
                   <div className="mt-1 bg-emerald-950/90 text-emerald-200 px-3 py-0.5 rounded-full text-[9px] font-mono border border-emerald-500/50 flex items-center space-x-1 shadow-lg">
                     <CheckCircle className="h-3 w-3 text-emerald-400" />
-                    <span>LOCKED • BREATHE WITH PACER</span>
+                    <span>LOCKED • 30HZ SENSING ACTIVE</span>
                   </div>
                 </div>
               ) : (

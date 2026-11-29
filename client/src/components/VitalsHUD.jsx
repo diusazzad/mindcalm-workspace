@@ -9,7 +9,7 @@ import {
   AlertTriangle,
   CheckCircle,
 } from "lucide-react";
-import { isPulseReady } from "../utils/vitalsHelpers";
+import { isPulseReady, resolveDisplayStateKey } from "../utils/vitalsHelpers";
 
 const STATE_CONFIG = {
   CALM_FLOW: {
@@ -32,6 +32,14 @@ const STATE_CONFIG = {
     badge: "bg-amber-950/70 text-amber-300 border-amber-700/60",
     dot: "bg-amber-400",
     ring: "border-amber-500/30",
+  },
+  WARMING_UP: {
+    label: "Warming Up Signal",
+    description:
+      "Face & shoulders locked — stabilizing optical pulse & respiratory baselines (15–30s).",
+    badge: "bg-cyan-950/70 text-cyan-300 border-cyan-700/60",
+    dot: "bg-cyan-400",
+    ring: "border-cyan-500/30",
   },
   STANDBY: {
     label: "Standby (Camera Off)",
@@ -67,14 +75,13 @@ export default function VitalsHUD({
   const blinkRate = isMeasuring ? (vitals?.blink_rate_cpm ?? 0) : 0;
   const blinksTotal = vitals?.blinks_total ?? vitals?.blinksTotal ?? 0;
 
-  let cognitiveStateKey = "STANDBY";
-  if (isSessionActive) {
-    if (!isHumanDetected) {
-      cognitiveStateKey = "OUT_OF_CIRCLE";
-    } else {
-      cognitiveStateKey = vitals?.cognitive_state || "CALM_FLOW";
-    }
-  }
+  const cognitiveStateKey = resolveDisplayStateKey({
+    isSessionActive,
+    isHumanDetected,
+    rawState: vitals?.cognitive_state,
+    pulseBpm,
+    respirationRpm,
+  });
 
   const stateMeta = STATE_CONFIG[cognitiveStateKey] || STATE_CONFIG.STANDBY;
   const isEyeStrainRisk = isMeasuring && (vitals?.eye_strain_risk ?? false);
@@ -139,7 +146,13 @@ export default function VitalsHUD({
           ) : isFaceTalking ? (
             <div className="flex items-center space-x-1.5 px-3 py-1 rounded-lg bg-indigo-950/60 border border-indigo-700/50 text-indigo-300 text-xs">
               <span className="h-2 w-2 rounded-full bg-indigo-400 animate-ping" />
-              <span>Vocal Motion (Breathing Gated)</span>
+              <span>
+                {vitals?.talking_source === "mic+optical"
+                  ? "Vocal Verified (Mic + Optical • Breathing Gated)"
+                  : vitals?.talking_source === "mic"
+                    ? "Mic Speech Active (Breathing Gated)"
+                    : "Vocal Motion (Breathing Gated)"}
+              </span>
             </div>
           ) : isEyeStrainRisk ? (
             <div className="flex items-center space-x-1.5 px-3 py-1.5 rounded-lg bg-amber-950/60 border border-amber-600/60 text-amber-300 text-xs font-medium animate-pulse">
@@ -166,7 +179,7 @@ export default function VitalsHUD({
           className={`p-4 rounded-2xl bg-slate-900/90 border shadow-lg relative overflow-hidden transition-all duration-200 flex flex-col justify-between ${
             isSessionActive && !isHumanDetected
               ? "border-rose-500/50 bg-rose-950/10"
-              : "border-slate-800 hover:border-rose-500/40"
+              : "border-slate-800 hover:border-slate-700"
           }`}
         >
           <div>
@@ -200,7 +213,11 @@ export default function VitalsHUD({
 
           <div className="mt-3 text-xs text-slate-400 flex items-center justify-between pt-2 border-t border-slate-800">
             <span>
-              {isLiveSdk ? "Presage SDK PPG" : "Browser Optical rPPG"}
+              {vitals?.pulse_source === "optical_bridge"
+                ? "Optical rPPG Bridge"
+                : isLiveSdk
+                  ? "Presage SDK PPG"
+                  : "Browser Optical rPPG"}
             </span>
             <span
               className={
@@ -261,7 +278,13 @@ export default function VitalsHUD({
           </div>
 
           <div className="mt-3 text-xs text-slate-400 flex items-center justify-between pt-2 border-t border-slate-800">
-            <span>{isLiveSdk ? "Presage HRV" : "Simulated Sync"}</span>
+            <span>
+              {vitals?.pulse_source === "optical_bridge" && hrvRmssd > 0
+                ? "Optical IBI RMSSD"
+                : isLiveSdk
+                  ? "Presage HRV"
+                  : "Simulated Sync"}
+            </span>
             <span
               className={
                 isSessionActive && !isHumanDetected
@@ -274,7 +297,9 @@ export default function VitalsHUD({
               {isSessionActive && !isHumanDetected
                 ? "Align in Circle"
                 : isMeasuring
-                  ? "Para/Symp"
+                  ? hrvRmssd > 0
+                    ? "Para/Symp"
+                    : "Warming up"
                   : "Standby"}
             </span>
           </div>
@@ -295,7 +320,11 @@ export default function VitalsHUD({
                 <span>RESPIRATION</span>
               </span>
               <span className="text-[11px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 font-mono">
-                Thoracic
+                {vitals?.respiration_source === "fused"
+                  ? "Opt+Mic"
+                  : vitals?.respiration_source === "acoustic"
+                    ? "Acoustic"
+                    : "Thoracic"}
               </span>
             </div>
 
@@ -304,8 +333,7 @@ export default function VitalsHUD({
             </div>
 
             <p className="text-[11px] text-slate-400 mb-2 font-normal leading-tight">
-              (Thoracic breathing pace estimate — detects shallow screen-apnea
-              habits)
+              (Thoracic + acoustic airflow pace — detects shallow screen-apnea)
             </p>
 
             <div className="flex items-baseline space-x-2">
@@ -319,7 +347,11 @@ export default function VitalsHUD({
           </div>
 
           <div className="mt-3 text-xs text-slate-400 flex items-center justify-between pt-2 border-t border-slate-800">
-            <span>Breathing Pace</span>
+            <span>
+              {vitals?.respiration_source === "fused"
+                ? "Camera + Mic Flow"
+                : "Breathing Pace"}
+            </span>
             <span
               className={
                 isSessionActive && !isHumanDetected
@@ -332,9 +364,11 @@ export default function VitalsHUD({
               {isSessionActive && !isHumanDetected
                 ? "Align in Circle"
                 : isMeasuring
-                  ? respirationRpm < 10
-                    ? "Deep"
-                    : "Standard"
+                  ? respirationRpm <= 0
+                    ? "Warming up"
+                    : respirationRpm < 10
+                      ? "Deep"
+                      : "Standard"
                   : "Standby"}
             </span>
           </div>
